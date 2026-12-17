@@ -1,379 +1,788 @@
 #!/usr/bin/env bash
 
-if [[ -z "${BASH_VERSINFO[0]}" || "${BASH_VERSINFO[0]}" -lt "4" ]]; then
+#############################
+##         Issues          ##
+#############################
+# If you experience any issues, please let me know here:
+# https://github.com/goose-ws/bash-scripts
+# These scripts are purely a passion project of convenience for myself, so pull requests welcome :)
+
+#############################
+##          About          ##
+#############################
+# Monitors /var/log/daemon.log on a UniFi OS gateway (e.g., UDM Pro) for DHCPACK entries,
+# logs newly seen (VLAN, MAC, IP) tuples to SQLite, resolves local PTR names via DNS, and
+# sends Telegram (and optional Apprise) notifications.
+#
+# Use '--install' to persist across reboots and firmware updates via a /data/on_boot.d/
+# wrapper that recreates and starts a dedicated systemd service (unifi-client-monitor.service).
+
+#############################
+##        Changelog        ##
+#############################
+# 2026-12-17
+# Added external .env support (unifi_client_monitor.env) and updateCheck / safe self-update
+# Added --install/--uninstall using a regular on_boot.d wrapper + systemd service with --no-block startup
+# Added atomic temp-file download and --version verification when bootstrapping yq
+# Added --foreground mode and ran readLog directly in daemon PID so the lockfile is kept alive
+# Fixed Telegram early-boot crashes by retrying transient curl errors instead of calling badExit
+# Migrated Telegram payloads to yq v4 JSON POST (removes xxd dependency), added HTML escaping, telegramAddr fallback, and optional Apprise
+# Replaced brittle syslog read -r parsing with timestamp-agnostic DHCPACK regex and single-stream tail -n +1 -F
+# Added explicit PATH, mkdir -p for logDir, host -W 5 timeout, SQLite busy timeout, and arch detection
+# 2025-05-10
+# Derived scriptName from realPath to avoid symlink-induced DB duplicates
+# Extracted processDhcpLine helper and added message_thread_id support
+
+#############################
+##       Installation      ##
+#############################
+# 1. Place this script at '/data/scripts/unifi_client_monitor.bash' and run 'chmod +x'.
+# 2. Copy 'unifi_client_monitor.env.example' to 'unifi_client_monitor.env' and configure it.
+# 3. Run '/data/scripts/unifi_client_monitor.bash --install' to create the systemd service and on_boot.d wrapper.
+
+#############################
+##      Sanity checks      ##
+#############################
+if [[ -z "${BASH_VERSINFO[0]}" || "${BASH_VERSINFO[0]}" -lt 4 ]]; then
     echo "This script requires Bash version 4 or greater"
     exit 255
 fi
 
-# Ensure we have 'yq'
-if ! [ -e "/usr/bin/yq" ]; then
-    wget https://github.com/mikefarah/yq/releases/latest/download/yq_linux_arm64 -O /usr/bin/yq
-    chmod +x /usr/bin/yq
-fi
+# Explicit PATH for cron, systemd, and on_boot.d
+PATH="/root/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-# Ensure we have sqlite3
-if ! [ -e "/usr/bin/sqlite3" ]; then
-    apt install sqlite3 -y
-fi
-
-# Dependency check
-depsArr=("curl" "date" "realpath" "sqlite3" "yq")
-depFail="0"
-for i in "${depsArr[@]}"; do
-    if [[ "${i:0:1}" == "/" ]]; then
-        if ! [[ -e "${i}" ]]; then
-            echo "Missing dependency [${i}]"
-            depFail="1"
-        fi
-    else
-        if ! command -v "${i}" > /dev/null 2>&1; then
-            echo "Missing dependency [${i}]"
-            depFail="1"
-        fi
-    fi
-done
-if [[ "${depFail}" -eq "1" ]]; then
-    echo "Dependency check failed"
-    exit 255
-fi
-
-# Define some external variables
-source "${0%bash}env"
-
-# Define some internal variables
-scriptName="${0##*/}"
-scriptName="${scriptName%.*}"
+# Symlink-aware paths: .env follows invoked name when present; DB/lock/log follow realPath
+# to avoid symlink-induced duplicate SQLite databases.
+invokedDir="$(cd "$(dirname "${0}")" && pwd)"
+invokedName="$(basename "${0}")"
 realPath="$(realpath "${0}")"
-sqliteDb="${realPath%/*}/.${scriptName}.db"
-lockFile="${realPath%/*}/.${scriptName}.lock"
-logFile="${realPath%/*}/${scriptName}.log"
-lineBreak=$'\n'
+targetDir="${realPath%/*}"
+targetName="$(basename "${realPath}")"
+baseName="${targetName%.*}"
 
-# Define some functions
-function printOutput {
-case "${1}" in
-    0) logLevel="[${colorRed}reqrd${colorReset}]";; # Required
-    1) logLevel="[${colorRed}error${colorReset}]";; # Errors
-    2) logLevel="[${colorYellow}warn${colorReset}] ";; # Warnings
-    3) logLevel="[${colorGreen}info${colorReset}] ";; # Informational
-    4) logLevel="[${colorCyan}verb${colorReset}] ";; # Verbose
-    5) logLevel="[${colorPurple}DEBUG${colorReset}]";; # Super Secret Debug Mode
-esac
-if [[ "${1}" -le "${outputVerbosity}" ]]; then
-    echo -e "${0##*/}   ::   $(date "+%Y-%m-%d %H:%M:%S")   ::   ${logLevel} ${2}"
+envFile="${invokedDir}/${invokedName%.*}.env"
+if ! [[ -e "${envFile}" ]] && [[ -e "${targetDir}/${baseName}.env" ]]; then
+    envFile="${targetDir}/${baseName}.env"
 fi
-if [[ "${1}" -le "1" ]]; then
-    errorArr+=("${2}")
-fi
-}
 
-function removeLock {
-if rm -f "${lockFile}"; then
-    if ! [[ "${1}" == "silent" ]]; then
-        printOutput "4" "Lockfile removed"
+sqliteDb="${targetDir}/${baseName}.db"
+lockFile="${targetDir}/.${baseName}.lock"
+logDir="${targetDir}/logs"
+logFile="${logDir}/${baseName}.log"
+daemonLog="/var/log/daemon.log"
+serviceName="unifi-client-monitor"
+serviceFile="/etc/systemd/system/${serviceName}.service"
+bootFile="/data/on_boot.d/11-unifi-client-monitor.sh"
+updateURL="https://raw.githubusercontent.com/goose-ws/bash-scripts/main/unifi_client_monitor.bash"
+
+# Safe defaults prior to loading .env
+outputVerbosity="3"
+lockAcquired="0"
+updateCheck="No"
+telegramAddr="api.telegram.org"
+
+# Enable ANSI colors only when writing to an interactive terminal
+if [[ -t 1 ]]; then
+    colorRed=$'\033[0;31m'
+    colorYellow=$'\033[0;33m'
+    colorGreen=$'\033[0;32m'
+    colorCyan=$'\033[0;36m'
+    colorPurple=$'\033[0;35m'
+    colorReset=$'\033[0m'
+else
+    colorRed=""
+    colorYellow=""
+    colorGreen=""
+    colorCyan=""
+    colorPurple=""
+    colorReset=""
+fi
+
+#############################
+##    Standard Functions   ##
+#############################
+printOutput () {
+    local level="${1}"
+    local msg="${2}"
+    local logLevel
+
+    if [[ -n "${telegramBotId}" ]]; then
+        msg="${msg//${telegramBotId}/[REDACTED_BOT_TOKEN]}"
     fi
-else
-    printOutput "1" "Unable to remove lockfile"
-fi
+
+    case "${level}" in
+        0) logLevel="[${colorRed}reqrd${colorReset}]";;
+        1) logLevel="[${colorRed}error${colorReset}]";;
+        2) logLevel="[${colorYellow}warn${colorReset}] ";;
+        3) logLevel="[${colorGreen}info${colorReset}] ";;
+        4) logLevel="[${colorCyan}verb${colorReset}] ";;
+        5) logLevel="[${colorPurple}DEBUG${colorReset}]";;
+        *) logLevel="[${colorGreen}info${colorReset}] ";;
+    esac
+
+    if [[ "${level}" -le "${outputVerbosity}" ]]; then
+        printf '%s   ::   %s   ::   %s %s\n' "${invokedName}" "$(date "+%Y-%m-%d %H:%M:%S")" "${logLevel}" "${msg}"
+    fi
 }
 
-function badExit {
-removeLock
-if [[ -z "${2}" ]]; then
-    printOutput "0" "Received signal: ${1}"
-    exit "255"
-else
-    printOutput "1" "${2} [Error code: ${1}]"
-    exit 1
-fi
-}
-
-function cleanExit {
-if [[ "${1}" == "silent" ]]; then
-    removeLock "silent"
-else
-    removeLock
-fi
-exit 0
-}
-
-function rawUrlEncode {
-local string="${1}"
-local strlen="${#string}"
-local encoded=()  # Declare encoded as an array
-local pos c o
-
-for (( pos=0 ; pos<strlen ; pos++ )); do
-    c="${string:$pos:1}"
-    if [[ "$c" =~ [[:ascii:]] ]]; then
-        case "${c}" in
-            [-_.~a-zA-Z0-9] ) o="${c}" ;;
-            * ) printf -v o '%%%02x' "'${c}" ;;
+ensureCoreDeps () {
+    # Best-effort recovery of yq and sqlite3 (commonly wiped after UniFi firmware upgrades)
+    if ! command -v yq > /dev/null 2>&1; then
+        local arch yqBin tmpYq
+        arch="$(uname -m 2>/dev/null)"
+        case "${arch}" in
+            aarch64|arm64) yqBin="yq_linux_arm64";;
+            x86_64|amd64)  yqBin="yq_linux_amd64";;
+            armv7l|armhf)  yqBin="yq_linux_arm";;
+            *) yqBin="yq_linux_arm64";;
         esac
-    else
-        o=$(echo -n "$c" | xxd -p -c1 | while read -r line; do echo -n "%${line}"; done)
+        printOutput "2" "yq not found; attempting download (${yqBin})"
+        tmpYq="$(mktemp)"
+        if [[ -n "${tmpYq}" ]]; then
+            if command -v curl > /dev/null 2>&1; then
+                curl -fsSL --connect-timeout 10 --max-time 60 \
+                    "https://github.com/mikefarah/yq/releases/latest/download/${yqBin}" -o "${tmpYq}" || rm -f "${tmpYq}"
+            elif command -v wget > /dev/null 2>&1; then
+                wget -T 30 --tries=2 -q \
+                    "https://github.com/mikefarah/yq/releases/latest/download/${yqBin}" -O "${tmpYq}" || rm -f "${tmpYq}"
+            else
+                rm -f "${tmpYq}"
+            fi
+
+            if [[ -s "${tmpYq}" ]]; then
+                chmod +x "${tmpYq}"
+                if "${tmpYq}" --version > /dev/null 2>&1; then
+                    mv -f "${tmpYq}" /usr/bin/yq
+                else
+                    printOutput "1" "Downloaded yq binary failed verification"
+                    rm -f "${tmpYq}"
+                fi
+            fi
+        fi
     fi
-    encoded+=("${o}")  # Add the encoded character to the array
-done
-printf "%s" "${encoded[@]}"
+
+    if ! command -v sqlite3 > /dev/null 2>&1 && command -v apt-get > /dev/null 2>&1; then
+        printOutput "2" "sqlite3 not found; attempting apt-get install"
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq > /dev/null 2>&1 \
+            && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sqlite3 > /dev/null 2>&1
+    fi
+
+    local -a depsArr=("awk" "basename" "chmod" "cp" "curl" "date" "grep" "head" "host" "md5sum" "mkdir" "mktemp" "printf" "realpath" "rm" "sqlite3" "tail" "uname" "yq")
+    local depFail="0"
+    local dep
+    for dep in "${depsArr[@]}"; do
+        if ! command -v "${dep}" > /dev/null 2>&1; then
+            printOutput "1" "Missing dependency [${dep}]"
+            depFail="1"
+        fi
+    done
+    if [[ "${depFail}" -eq 1 ]]; then
+        printOutput "1" "Dependency check failed"
+        exit 255
+    fi
 }
 
-function callCurlGet {
-# URL to call should be ${1}
-# Custom UA can be ${2}
-# Will return the variable ${curlOutput}
-if [[ -z "${1}" ]]; then
-    badExit "1" "No input URL provided for GET"
-fi
-if [[ -z "${2}" ]]; then
-    curlOutput="$(curl -skL -m 15 "${1}" 2>&1)"
-else
-    curlOutput="$(curl -skL -m 15 -A "${2}" "${1}" 2>&1)"
-fi
-curlExitCode="${?}"
-retryCount=0
-retryDelay=5
-while [[ "${curlExitCode}" -eq "28" ]] && [[ "${retryDelay}" -le 30 ]]; do
-    printOutput "2" "Curl timed out, waiting ${retryDelay} seconds then trying again (attempt ${retryCount})"
-    sleep "${retryDelay}"
+acquireLock () {
+    if [[ -e "${lockFile}" ]]; then
+        local existingPid
+        existingPid="$(<"${lockFile}")"
+        if [[ -n "${existingPid}" ]] && kill -0 "${existingPid}" > /dev/null 2>&1; then
+            printOutput "3" "Already running PID [${existingPid}], exiting"
+            exit 0
+        else
+            printOutput "2" "Removing stale lockfile for PID [${existingPid:-unknown}]"
+            rm -f "${lockFile}"
+        fi
+    fi
+    echo "${$}" > "${lockFile}"
+    lockAcquired="1"
+}
+
+removeLock () {
+    if [[ "${lockAcquired}" -eq 1 ]]; then
+        if rm -f "${lockFile}"; then
+            lockAcquired="0"
+            if [[ "${1}" != "silent" ]]; then
+                printOutput "4" "Lockfile removed"
+            fi
+        else
+            printOutput "1" "Unable to remove lockfile"
+        fi
+    fi
+}
+
+badExit () {
+    removeLock
     if [[ -z "${2}" ]]; then
-        curlOutput="$(curl -skL "${1}" 2>&1)"
+        printOutput "0" "Received signal: ${1}"
+        exit 255
     else
-        curlOutput="$(curl -skL -A "${2}" "${1}" 2>&1)"
+        printOutput "1" "${2} [Error code: ${1}]"
+        exit "${1}"
     fi
-    curlExitCode="${?}"
-    retryDelay="$(( retryDelay + 5 ))"
-    retryCount="$(( retryCount + 1 ))"
-done
-
-if [[ "${curlExitCode}" -ne "0" ]]; then
-    printOutput "1" "Curl returned non-zero exit code ${curlExitCode}"
-    printOutput "1" "Curl output:"
-    while read -r i; do
-        printOutput "1" "${i}"
-    done <<<"${curlOutput}"
-    badExit "2" "Bad curl output"
-fi
 }
 
-function sendTelegramMessage {
-# Message to send should be passed as function positional parameter #1
-callCurlGet "https://api.telegram.org/bot${telegramBotId}/getMe"
-if ! [[ "$(yq -p json ".ok" <<<"${curlOutput}")" == "true" ]]; then
-    printOutput "1" "Telegram bot API check failed"
-else
-    printOutput "4" "Telegram bot API key authenticated [$(yq -p json ".result.username" <<<"${curlOutput}")]"
-    callCurlGet "https://api.telegram.org/bot${telegramBotId}/getChat?chat_id=${telegramChannelId}"
-    if [[ "$(yq -p json ".ok" <<<"${curlOutput}")" == "true" ]]; then
-        printOutput "4" "Telegram channel authenticated [$(yq -p json ".result.title" <<<"${curlOutput}")]"
-        msgEncoded="$(rawUrlEncode "${1}")"
-        callCurlGet "https://api.telegram.org/bot${telegramBotId}/sendMessage?chat_id=${telegramChannelId}&parse_mode=html&text=${msgEncoded}"
-        # Check to make sure Telegram returned a true value for ok
-        if ! [[ "$(yq -p json ".ok" <<<"${curlOutput}")" == "true" ]]; then
-            printOutput "1" "Failed to send Telegram message:"
-            printOutput "1" ""
-            while read -r i; do
-                printOutput "1" "${i}"
-            done < <(yq -p json "." <<<"${curlOutput}")
-            printOutput "1" ""
+htmlEscape () {
+    local s="${1}"
+    s="${s//&/&amp;}"
+    s="${s//</&lt;}"
+    s="${s//>/&gt;}"
+    printf '%s' "${s}"
+}
+
+sqlEscape () {
+    printf '%s' "${1//\'/\'\'}"
+}
+
+isValidIPv4 () {
+    local ip="${1}"
+    if ! [[ "${ip}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        return 1
+    fi
+    local o
+    for o in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+        if [[ "${#o}" -gt 1 && "${o:0:1}" == "0" ]] || (( 10#${o} > 255 )); then
+            return 1
+        fi
+    done
+    return 0
+}
+
+tgCurl () {
+    # Usage: tgCurl <URL> [JSON_BODY]
+    # Sets global tgResponse; retries transient network/DNS/timeout errors without killing the daemon.
+    local url="${1}"
+    local body="${2}"
+    local -a delays=(5 10 20)
+    local attempt=0
+    local rc=0
+
+    while true; do
+        if [[ -n "${body}" ]]; then
+            tgResponse="$(curl -skL --connect-timeout 10 --max-time 20 \
+                -H "Host: api.telegram.org" \
+                -H "Content-Type: application/json" \
+                -X POST -d "${body}" \
+                "${url}" 2>&1)"
+        else
+            tgResponse="$(curl -skL --connect-timeout 10 --max-time 20 \
+                -H "Host: api.telegram.org" \
+                "${url}" 2>&1)"
+        fi
+        rc="${?}"
+
+        if [[ "${rc}" -eq 0 && -n "${tgResponse}" ]]; then
+            return 0
+        fi
+
+        # Retry transient failures: DNS (6), connect (7), timeout (28), TLS (35), empty (52), recv (56)
+        if [[ "${rc}" =~ ^(6|7|28|35|52|56)$ && "${attempt}" -lt "${#delays[@]}" ]]; then
+            printOutput "2" "Telegram curl error (${rc}); retrying in ${delays[${attempt}]}s (attempt $((attempt + 1))/${#delays[@]})"
+            sleep "${delays[${attempt}]}"
+            attempt=$((attempt + 1))
+            continue
+        fi
+
+        printOutput "1" "Telegram curl failed (exit ${rc}): ${tgResponse:-<empty>}"
+        return 1
+    done
+}
+
+sendTelegramMessage () {
+    local messageText="${1}"
+    if [[ -z "${telegramBotId}" ]] || [[ -z "${telegramChannelId[0]}" ]]; then
+        return 0
+    fi
+
+    local tgHost="${telegramAddr:-api.telegram.org}"
+    local baseUrl="https://${tgHost}/bot${telegramBotId}"
+
+    if ! tgCurl "${baseUrl}/getMe"; then
+        return 1
+    fi
+    if [[ "$(yq -p json '.ok // false' <<<"${tgResponse}" 2>/dev/null)" != "true" ]]; then
+        printOutput "1" "Telegram bot API check failed"
+        return 1
+    fi
+    printOutput "4" "Telegram bot API key authenticated [$(yq -p json '.result.username // "unknown"' <<<"${tgResponse}" 2>/dev/null)]"
+
+    local entry chanId extraParams payload pair key val anyFailed=0
+    local -a pairs
+    for entry in "${telegramChannelId[@]}"; do
+        [[ -z "${entry}" ]] && continue
+
+        chanId="${entry%%&*}"
+        extraParams="${entry#${chanId}}"
+
+        # Backwards compatibility if telegramThreadId is set separately in .env
+        if [[ -n "${telegramThreadId}" && "${extraParams}" != *"message_thread_id="* ]]; then
+            extraParams="${extraParams}&message_thread_id=${telegramThreadId}"
+        fi
+
+        payload="$(CHAT_ID="${chanId}" TEXT="${messageText}" yq -n -o json \
+            '.chat_id = strenv(CHAT_ID) | .text = strenv(TEXT) | .parse_mode = "HTML"')"
+
+        if [[ -n "${extraParams}" ]]; then
+            IFS='&' read -ra pairs <<< "${extraParams#&}"
+            for pair in "${pairs[@]}"; do
+                [[ -z "${pair}" || "${pair}" != *=* ]] && continue
+                key="${pair%%=*}"
+                val="${pair#*=}"
+                if [[ "${key}" == "silent" ]]; then
+                    key="disable_notification"
+                fi
+                if [[ "${val}" =~ ^[0-9]+$ || "${val}" == "true" || "${val}" == "false" ]]; then
+                    payload="$(K="${key}" V="${val}" yq -p json -o json '.[strenv(K)] = env(V)' <<<"${payload}")"
+                else
+                    payload="$(K="${key}" V="${val}" yq -p json -o json '.[strenv(K)] = strenv(V)' <<<"${payload}")"
+                fi
+            done
+        fi
+
+        if ! tgCurl "${baseUrl}/getChat?chat_id=${chanId}"; then
+            anyFailed=1
+            continue
+        fi
+        if [[ "$(yq -p json '.ok // false' <<<"${tgResponse}" 2>/dev/null)" != "true" ]]; then
+            printOutput "1" "Telegram channel check failed for ${chanId}"
+            anyFailed=1
+            continue
+        fi
+        printOutput "4" "Telegram channel authenticated [$(yq -p json '.result.title // .result.username // .result.id' <<<"${tgResponse}" 2>/dev/null)]"
+
+        if ! tgCurl "${baseUrl}/sendMessage" "${payload}"; then
+            anyFailed=1
+            continue
+        fi
+        if [[ "$(yq -p json '.ok // false' <<<"${tgResponse}" 2>/dev/null)" != "true" ]]; then
+            printOutput "1" "Failed to send Telegram message: $(yq -p json -o json '.' <<<"${tgResponse}" 2>/dev/null || echo "${tgResponse}")"
+            anyFailed=1
         else
             printOutput "4" "Telegram message sent successfully"
         fi
-    else
-        printOutput "1" "Telegram channel check failed"
-    fi
-fi
+    done
+
+    return "${anyFailed}"
 }
 
-function sqDb {
-# Log the command we're executing to the database, for development purposes
-# Execute the command
-if sqOutput="$(sqlite3 "${sqliteDb}" "${1}" 2>&1)"; then
-    if [[ -n "${sqOutput}" ]]; then
-        echo "${sqOutput}"
+sendAppriseMessage () {
+    local bodyText="${1}"
+    if [[ -z "${appriseUrl}" ]]; then
+        return 0
     fi
-else
-    sqlite3 "${sqliteDb}" "INSERT OR IGNORE INTO db_log (COMMAND, OUTPUT, TIME) VALUES ('${1//\'/\'\'}', '${sqOutput//\'/\'\'}', '$(date)');"
-    if [[ -n "${sqOutput}" ]]; then
-        echo "${sqOutput}"
+
+    local payload response httpCode body rc
+    payload="$(TITLE="UniFi Client Monitor" BODY="${bodyText}" yq -n -o json '.title = strenv(TITLE) | .body = strenv(BODY)')"
+
+    response="$(curl -skL --connect-timeout 10 --max-time 20 -X POST \
+        -H "Content-Type: application/json" \
+        -d "${payload}" \
+        -w $'\n%{http_code}' \
+        "${appriseUrl}" 2>&1)"
+    rc="${?}"
+    if [[ "${rc}" -ne 0 ]]; then
+        printOutput "1" "Curl to Apprise returned exit code: ${rc}"
+        return 1
     fi
-    return 1
-fi
+    httpCode="${response##*$'\n'}"
+    body="${response%$'\n'*}"
+    if [[ "${httpCode}" =~ ^2[0-9][0-9]$ ]]; then
+        printOutput "4" "Apprise message sent successfully (HTTP ${httpCode})"
+    else
+        printOutput "1" "Apprise returned HTTP ${httpCode}: ${body}"
+        return 1
+    fi
 }
 
-function readLog {
-# Read old entries
-while read -r _timestamp _hostname _daemon _vlan _addr _mac _name; do
-    if ! [[ "${_vlan}" =~ ^"DHCPACK".* ]]; then
-        # Not a DHCPACK line
-        continue
-    fi
-    # We are a DHCPACK line
-    # Clean up our VLAN variable
-    printOutput "5" "Pre-sanitized VLAN [${_vlan}]"
-    _vlan="${_vlan#DHCPACK\(br}"
-    _vlan="${_vlan%\)}"
-    printOutput "5" "Post-sanitized VLAN [${_vlan}]"
-    if ! [[ "${_vlan}" =~ ^[0-9]+$ ]]; then
-        printOutput "1" "Invalid VLAN [${_vlan}]"
-        continue
-    fi
-    if [[ -z "${_name}" ]]; then
-        _name="[No client name]"
-    fi
-    # Check and see if we already have this MAC/IP logged under this VLAN and timestamp
-    dbCount="$(sqDb "SELECT COUNT(1) FROM client WHERE VLAN = '${_vlan//\'/\'\'}' AND MAC = '${_mac//\'/\'\'}' AND IP = '${_addr//\'/\'\'}';")"
-    if [[ "${dbCount}" -ne "0" ]]; then
-        printOutput "3" "Skipping previously logged client [${_name}]"
-        printOutput "5" "VLAN [${_vlan}] | MAC [${_mac}] | IP [${_addr}]"
-        continue
-    fi
-    # Check and see if we have a local entry for it
-    if _locName="$(host "${_addr}" "${localDNS}")"; then
-        # We do, probably
-        _locName="$(tail -n 1 <<<"${_locName}")"
-        _locName="${_locName#* domain name pointer }"
-        _locName="${_locName%.}"
-    else
-        _locName="[No local address found]"
-    fi
-    # Check and see if we've logged this MAC before
-    _macLogged="$(sqDb "SELECT COUNT(1) FROM client WHERE MAC = '${_mac//\'/\'\'}';")"
-    if [[ "${macLogged}" -eq "0" ]]; then
-        _macLogged="No"
-    else
-        _macLogged="Yes"
-    fi
-    # We have zero DB entries for this, let's create one
-    if sqDb "INSERT OR IGNORE INTO client (VLAN, MAC, IP, NAME, CREATED) VALUES ('${_vlan//\'/\'\'}', '${_mac//\'/\'\'}', '${_addr//\'/\'\'}', '${_name//\'/\'\'}', '$(date)');"; then
-        printOutput "3" "Logged new client [${_name}] on VLAN ID [${_vlan}] with MAC address [${_mac}] and IP address [${_addr}]"
-        # Send a telegram message
-        sendTelegramMessage "$(printf '<b>Unifi Client Monitor</b>\n\nClient Name: <code>%s</code>\nLocal Address: <code>%s</code>\nVLAN ID: <code>%s</code>\nMAC Address: <code>%s</code>\nMAC seen before: <code>%s</code>\nIP Address: <code>%s</code>\n' \
-                              "${_name}" \
-                              "${_locName}" \
-                              "${_vlan}" \
-                              "${_mac}" \
-                              "${_macLogged}" \
-                              "${_addr}")"
-    else
-        printOutput "1" "Failed to log new client [${_name}] on VLAN ID [${_vlan}] with MAC address [${_mac}] and IP address [${_addr}]"
-    fi
-done < "/var/log/daemon.log"
+selfUpdate () {
+    local tmpFile oldStartLine newStartLine line
+    local -a changelogArr=()
 
-# Now read new entries
-while read -r _timestamp _hostname _daemon _vlan _addr _mac _name; do
-    if ! [[ "${_vlan}" =~ ^"DHCPACK".* ]]; then
-        # Not a DHCPACK line
-        continue
+    oldStartLine="0"
+    while IFS= read -r line; do
+        if [[ "${line}" == "##        Changelog        ##" ]]; then
+            oldStartLine="1"
+        elif [[ "${oldStartLine}" -eq 1 ]]; then
+            oldStartLine="2"
+        elif [[ "${oldStartLine}" -eq 2 ]]; then
+            oldStartLine="${line}"
+            break
+        fi
+    done < "${realPath}"
+
+    tmpFile="$(mktemp)" || badExit "3" "Unable to create temporary file for update"
+
+    if ! curl -fsSL --connect-timeout 10 --max-time 30 "${updateURL}" -o "${tmpFile}"; then
+        rm -f "${tmpFile}"
+        badExit "3" "Unable to download update from ${updateURL}"
     fi
-    # We are a DHCPACK line
-    # Clean up our VLAN variable
-    printOutput "5" "Pre-sanitized VLAN [${_vlan}]"
-    _vlan="${_vlan#DHCPACK\(br}"
-    _vlan="${_vlan%\)}"
-    printOutput "5" "Post-sanitized VLAN [${_vlan}]"
-    if ! [[ "${_vlan}" =~ ^[0-9]+$ ]]; then
-        printOutput "1" "Invalid VLAN [${_vlan}]"
-        continue
+
+    if ! [[ -s "${tmpFile}" ]] || ! head -n 1 "${tmpFile}" | grep -q "^#!.*bash"; then
+        rm -f "${tmpFile}"
+        badExit "3" "Downloaded file does not appear to be a valid bash script"
     fi
-    if [[ -z "${_name}" ]]; then
-        _name="[No client name]"
+
+    if ! bash -n "${tmpFile}" > /dev/null 2>&1; then
+        rm -f "${tmpFile}"
+        badExit "3" "Downloaded update failed bash syntax check"
     fi
-    # Check and see if we already have this MAC/IP logged under this VLAN and timestamp
-    dbCount="$(sqDb "SELECT COUNT(1) FROM client WHERE VLAN = '${_vlan//\'/\'\'}' AND MAC = '${_mac//\'/\'\'}' AND IP = '${_addr//\'/\'\'}';")"
-    if [[ "${dbCount}" -ne "0" ]]; then
-        printOutput "3" "Skipping previously logged client [${_name}]"
-        printOutput "5" "VLAN [${_vlan}] | MAC [${_mac}] | IP [${_addr}]"
-        continue
+
+    if [[ "$(md5sum "${tmpFile}" | awk '{print $1}')" == "$(md5sum "${realPath}" | awk '{print $1}')" ]]; then
+        rm -f "${tmpFile}"
+        printOutput "0" "Already running the latest version"
+        exit 0
     fi
-    # Check and see if we have a local entry for it
-    if _locName="$(host "${_addr}" "${localDNS}")"; then
-        # We do, probably
+
+    newStartLine="0"
+    while IFS= read -r line; do
+        if [[ "${newStartLine}" -eq 2 ]]; then
+            if [[ "${line}" == "${oldStartLine}" || "${line}" == "#############################" ]]; then
+                break
+            fi
+            if [[ "${line:2:1}" =~ ^[0-9]$ ]]; then
+                changelogArr+=(" ${line#\#}")
+            else
+                changelogArr+=("  - ${line#\#}")
+            fi
+        elif [[ "${newStartLine}" -eq 1 ]]; then
+            newStartLine="2"
+        elif [[ "${line}" == "##        Changelog        ##" ]]; then
+            newStartLine="1"
+        fi
+    done < "${tmpFile}"
+
+    if cp "${tmpFile}" "${realPath}" && chmod +x "${realPath}"; then
+        rm -f "${tmpFile}"
+        printOutput "0" "Update complete (run 'systemctl restart ${serviceName}' to reload if running as a service)"
+        if [[ "${#changelogArr[@]}" -gt 0 ]]; then
+            printOutput "0" "Changelog:"
+            for line in "${changelogArr[@]}"; do
+                printOutput "0" "${line}"
+            done
+        fi
+        exit 0
+    else
+        rm -f "${tmpFile}"
+        badExit "2" "Update downloaded, but unable to replace or chmod +x ${realPath}"
+    fi
+}
+
+loadEnv () {
+    if [[ -e "${envFile}" ]]; then
+        # shellcheck source=/dev/null
+        source "${envFile}"
+    else
+        badExit "5" "Error: \"${envFile}\" does not appear to exist"
+    fi
+
+    # Resolve logFile again if logDir was customized in .env
+    logFile="${logDir}/${baseName}.log"
+
+    # Strip accidental CR/LF from tokens read from files
+    telegramBotId="${telegramBotId//$'\r'/}"
+    telegramBotId="${telegramBotId//$'\n'/}"
+    telegramAddr="${telegramAddr:-api.telegram.org}"
+
+    if ! [[ "${updateCheck,,}" =~ ^(yes|no|true|false)$ ]]; then
+        printOutput "2" "Invalid updateCheck [${updateCheck}], assuming No"
+        updateCheck="No"
+    fi
+    if ! [[ "${outputVerbosity}" =~ ^[0-5]$ ]]; then
+        printOutput "2" "Invalid outputVerbosity [${outputVerbosity}], assuming level 3 (Info)"
+        outputVerbosity="3"
+    fi
+    if ! isValidIPv4 "${localDNS}"; then
+        badExit "6" "Invalid localDNS IPv4 address in ${envFile}: ${localDNS:-<empty>}"
+    fi
+}
+
+installService () {
+    mkdir -p "${logDir}"
+
+    if ! [[ -d "/data/on_boot.d" ]]; then
+        badExit "7" "/data/on_boot.d does not exist; install on-boot-script support first"
+    fi
+
+    # Remove existing symlink/file first so redirecting to ${bootFile} cannot overwrite ${realPath}
+    if [[ -L "${bootFile}" || -e "${bootFile}" ]]; then
+        rm -f "${bootFile}"
+    fi
+
+    cat <<EOF > "${serviceFile}"
+[Unit]
+Description=UniFi Client Monitor (DHCPACK watcher)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env bash ${realPath} --foreground
+Restart=always
+RestartSec=15
+StandardOutput=append:${logFile}
+StandardError=append:${logFile}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat <<EOF > "${bootFile}"
+#!/bin/sh
+mkdir -p "${logDir}"
+cat <<'UNIT' > "${serviceFile}"
+[Unit]
+Description=UniFi Client Monitor (DHCPACK watcher)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env bash ${realPath} --foreground
+Restart=always
+RestartSec=15
+StandardOutput=append:${logFile}
+StandardError=append:${logFile}
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable ${serviceName}.service
+systemctl start --no-block ${serviceName}.service
+EOF
+    chmod +x "${bootFile}"
+
+    if command -v systemctl > /dev/null 2>&1; then
+        systemctl daemon-reload
+        systemctl enable --now "${serviceName}.service"
+        printOutput "0" "Installed ${serviceName}.service and boot wrapper ${bootFile}"
+    else
+        printOutput "2" "systemctl not found; wrote ${bootFile} only"
+    fi
+    exit 0
+}
+
+uninstallService () {
+    if command -v systemctl > /dev/null 2>&1; then
+        systemctl disable --now "${serviceName}.service" > /dev/null 2>&1 || true
+    fi
+    rm -f "${serviceFile}" "${bootFile}"
+    if command -v systemctl > /dev/null 2>&1; then
+        systemctl daemon-reload
+    fi
+    printOutput "0" "Removed ${serviceName}.service and ${bootFile}"
+    exit 0
+}
+
+#############################
+##     Unique Functions    ##
+#############################
+sqDb () {
+    local query="${1}"
+    local sqOutput
+    if sqOutput="$(sqlite3 -cmd ".timeout 5000" "${sqliteDb}" "${query}" 2>&1)"; then
+        if [[ -n "${sqOutput}" ]]; then
+            printf '%s\n' "${sqOutput}"
+        fi
+        return 0
+    else
+        local escQ escOut
+        escQ="$(sqlEscape "${query}")"
+        escOut="$(sqlEscape "${sqOutput}")"
+        sqlite3 -cmd ".timeout 5000" "${sqliteDb}" \
+            "INSERT INTO db_log (COMMAND, OUTPUT, TIME) VALUES ('${escQ}', '${escOut}', '$(date '+%Y-%m-%d %H:%M:%S')');" > /dev/null 2>&1 || true
+        printOutput "1" "SQLite error: ${sqOutput}"
+        return 1
+    fi
+}
+
+initDb () {
+    if sqlite3 -cmd ".timeout 5000" "${sqliteDb}" \
+        "CREATE TABLE IF NOT EXISTS client(
+            INT_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+            VLAN INTEGER,
+            MAC TEXT,
+            IP TEXT,
+            NAME TEXT,
+            CREATED TEXT
+        );
+        CREATE TABLE IF NOT EXISTS db_log(
+            INT_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+            COMMAND TEXT,
+            OUTPUT TEXT,
+            TIME TEXT
+        );"; then
+        printOutput "4" "Verified sqlite DB schema [${sqliteDb}]"
+    else
+        badExit "1" "Failed to initialize sqlite DB [${sqliteDb}]"
+    fi
+}
+
+processDhcpLine () {
+    local line="${1}"
+
+    # Matches both 3-token BSD syslog timestamps and 1-token ISO-8601 timestamps
+    if ! [[ "${line}" =~ DHCPACK\(br([0-9]+)\)[[:space:]]+([0-9]{1,3}(\.[0-9]{1,3}){3})[[:space:]]+([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})([[:space:]]+(.*))?$ ]]; then
+        return 0
+    fi
+
+    local _vlan="${BASH_REMATCH[1]}"
+    local _addr="${BASH_REMATCH[2]}"
+    local _mac="${BASH_REMATCH[4],,}"
+    local _name="${BASH_REMATCH[7]}"
+
+    _name="${_name//$'\r'/}"
+    _name="${_name#"${_name%%[![:space:]]*}"}"
+    _name="${_name%"${_name##*[![:space:]]}"}"
+    [[ -z "${_name}" ]] && _name="[No client name]"
+
+    if ! isValidIPv4 "${_addr}"; then
+        printOutput "1" "Ignoring DHCPACK with invalid IPv4 [${_addr}]"
+        return 0
+    fi
+
+    local escMac escAddr escName dbCount
+    escMac="$(sqlEscape "${_mac}")"
+    escAddr="$(sqlEscape "${_addr}")"
+    escName="$(sqlEscape "${_name}")"
+
+    dbCount="$(sqDb "SELECT COUNT(1) FROM client WHERE VLAN = '${_vlan}' AND MAC = '${escMac}' AND IP = '${escAddr}';")" || return 1
+    if ! [[ "${dbCount}" =~ ^[0-9]+$ ]]; then
+        printOutput "1" "Unexpected DB count [${dbCount}] for MAC [${_mac}]"
+        return 1
+    fi
+    if [[ "${dbCount}" -ne 0 ]]; then
+        printOutput "4" "Skipping previously logged client [${_name}] (VLAN ${_vlan} | ${_mac} | ${_addr})"
+        return 0
+    fi
+
+    local _locName
+    if _locName="$(host -W 5 "${_addr}" "${localDNS}" 2>/dev/null)" && [[ "${_locName}" == *" domain name pointer "* ]]; then
         _locName="$(tail -n 1 <<<"${_locName}")"
         _locName="${_locName#* domain name pointer }"
         _locName="${_locName%.}"
     else
         _locName="[No local DNS record found]"
     fi
-    # Check and see if we've logged this MAC before
-    _macLogged="$(sqDb "SELECT COUNT(1) FROM client WHERE MAC = '${_mac//\'/\'\'}';")"
-    if [[ "${macLogged}" -eq "0" ]]; then
-        _macLogged="No"
-    else
+
+    local _macCount _macLogged="No"
+    _macCount="$(sqDb "SELECT COUNT(1) FROM client WHERE MAC = '${escMac}';")" || _macCount=0
+    if [[ "${_macCount}" =~ ^[0-9]+$ && "${_macCount}" -gt 0 ]]; then
         _macLogged="Yes"
     fi
-    # We have zero DB entries for this, let's create one
-    if sqDb "INSERT OR IGNORE INTO client (VLAN, MAC, IP, NAME, CREATED) VALUES ('${_vlan//\'/\'\'}', '${_mac//\'/\'\'}', '${_addr//\'/\'\'}', '${_name//\'/\'\'}', '$(date)');"; then
-        printOutput "3" "Logged new client [${_name}] on VLAN ID [${_vlan}] with MAC address [${_mac}] and IP address [${_addr}]"
-        # Send a telegram message
-        sendTelegramMessage "$(printf '<b>Unifi Client Monitor</b>\n\nClient Name: <code>%s</code>\nLocal Name: <code>%s</code>\nVLAN ID: <code>%s</code>\nMAC Address: <code>%s</code>\nMAC seen before: <code>%s</code>\nIP Address: <code>%s</code>\n' \
-                              "${_name}" \
-                              "${_locName}" \
-                              "${_vlan}" \
-                              "${_mac}" \
-                              "${_macLogged}" \
-                              "${_addr}")"
+
+    if sqDb "INSERT INTO client (VLAN, MAC, IP, NAME, CREATED) VALUES ('${_vlan}', '${escMac}', '${escAddr}', '${escName}', '$(date '+%Y-%m-%d %H:%M:%S')');"; then
+        printOutput "3" "Logged new client [${_name}] on VLAN [${_vlan}] | MAC [${_mac}] | IP [${_addr}] | PTR [${_locName}]"
+
+        local htmlMsg plainMsg
+        printf -v htmlMsg '<b>UniFi Client Monitor</b>\n\nClient Name: <code>%s</code>\nLocal Name: <code>%s</code>\nVLAN ID: <code>%s</code>\nMAC Address: <code>%s</code>\nMAC seen before: <code>%s</code>\nIP Address: <code>%s</code>' \
+            "$(htmlEscape "${_name}")" \
+            "$(htmlEscape "${_locName}")" \
+            "${_vlan}" \
+            "${_mac}" \
+            "${_macLogged}" \
+            "${_addr}"
+        sendTelegramMessage "${htmlMsg}" || true
+
+        if [[ -n "${appriseUrl}" ]]; then
+            printf -v plainMsg 'Client Name: %s\nLocal Name: %s\nVLAN ID: %s\nMAC Address: %s\nMAC seen before: %s\nIP Address: %s' \
+                "${_name}" "${_locName}" "${_vlan}" "${_mac}" "${_macLogged}" "${_addr}"
+            sendAppriseMessage "${plainMsg}" || true
+        fi
     else
-        printOutput "1" "Failed to log new client [${_name}] on VLAN ID [${_vlan}] with MAC address [${_mac}] and IP address [${_addr}]"
+        printOutput "1" "Failed to log new client [${_name}] on VLAN [${_vlan}] | MAC [${_mac}] | IP [${_addr}]"
     fi
-done < <(tail -q -n 0 -F "/var/log/daemon.log")
 }
 
-# Check if lockfile exists and process is still running
-if [[ -e "${lockFile}" ]]; then
-    existingPid="$(<"${lockFile}")"
-    if kill -0 "${existingPid}" > /dev/null 2>&1; then
-        # Valid running process, do not start another
-        printOutput "3" "Already running PID [${existingPid}], exiting"
+readLog () {
+    while ! [[ -r "${daemonLog}" ]]; do
+        printOutput "3" "Waiting for ${daemonLog} to exist..."
+        sleep 5
+    done
+
+    printOutput "3" "Monitoring ${daemonLog} (backfill + follow)"
+    local line
+    while IFS= read -r line; do
+        processDhcpLine "${line}"
+    done < <(tail -q -n +1 -F "${daemonLog}")
+}
+
+#############################
+##  Positional parameters  ##
+#############################
+runMode="daemon"
+case "${1,,}" in
+    "-h"|"--help")
+        echo "-h  --help        Displays this help message"
+        echo "-u  --update      Self-update to the most recent version"
+        echo "--foreground      Run monitor in foreground (used by systemd)"
+        echo "--install         Install systemd service and /data/on_boot.d wrapper"
+        echo "--uninstall       Remove systemd service and /data/on_boot.d wrapper"
         exit 0
-    else
-        printOutput "2" "Stale lockfile found for PID [${existingPid}], removing"
-        rm -f "${lockFile}"
+    ;;
+    "-u"|"--update")
+        selfUpdate
+    ;;
+    "--foreground")
+        runMode="foreground"
+    ;;
+    "--install")
+        ensureCoreDeps
+        loadEnv
+        installService
+    ;;
+    "--uninstall")
+        uninstallService
+    ;;
+    "")
+        runMode="daemon"
+    ;;
+    *)
+        echo "Unknown option: ${1} (use --help for usage)"
+        exit 1
+    ;;
+esac
+
+#############################
+##   Bootstrap & Run       ##
+#############################
+ensureCoreDeps
+loadEnv
+mkdir -p "${logDir}"
+
+if [[ "${updateCheck,,}" =~ ^(yes|true)$ ]]; then
+    remoteContent="$(curl -fsSL --connect-timeout 3 --max-time 5 "${updateURL}" 2>/dev/null)"
+    if [[ -n "${remoteContent}" ]]; then
+        newest="$(printf '%s' "${remoteContent}" | md5sum | awk '{print $1}')"
+        current="$(md5sum "${realPath}" | awk '{print $1}')"
+        if [[ "${newest}" != "${current}" ]]; then
+            printOutput "0" "A newer version is available (run '${invokedName} --update')"
+        fi
     fi
 fi
 
-# Signal traps
+# Manual detached launch (fallback when not invoked via systemd --foreground)
+if [[ "${runMode}" == "daemon" && -z "${DAEMONIZED}" ]]; then
+    if [[ -e "${lockFile}" ]]; then
+        existingPid="$(<"${lockFile}")"
+        if [[ -n "${existingPid}" ]] && kill -0 "${existingPid}" > /dev/null 2>&1; then
+            printOutput "3" "Already running PID [${existingPid}], exiting"
+            exit 0
+        fi
+    fi
+    DAEMONIZED=1 setsid bash "${realPath}" --foreground </dev/null >> "${logFile}" 2>&1 &
+    printOutput "3" "Started ${baseName} in background [PID ${!}] -> ${logFile}"
+    exit 0
+fi
+
+# Foreground/daemon worker: holds lockfile for its full lifetime
 trap "badExit SIGINT" INT
 trap "badExit SIGQUIT" QUIT
-trap "cleanExit" EXIT
+trap "badExit SIGTERM" TERM
+trap "removeLock silent" EXIT
 
-# If our database does not exist, initialize it
-if ! [[ -e "${sqliteDb}" ]]; then
-    if sqlite3 "${sqliteDb}" "CREATE TABLE client(
-    INT_ID INTEGER PRIMARY KEY AUTOINCREMENT,
-    VLAN INTEGER,
-    MAC TEXT,
-    IP TEXT,
-    NAME TEXT,
-    CREATED TEXT
-    );"; then
-        printOutput "5" "Initialized sqlite DB [${sqliteDb}]"
-    else
-        badExit "1" "Failed to initialize sqlite DB [${sqliteDb}]"
-    fi
-    if sqlite3 "${sqliteDb}" "CREATE TABLE db_log(
-    INT_ID INTEGER PRIMARY KEY AUTOINCREMENT,
-    COMMAND TEXT,
-    OUTPUT TEXT,
-    TIME TEXT
-    );"; then
-        printOutput "5" "Initialized sqlite error log [${sqliteDb}]"
-    else
-        badExit "2" "Failed to initialize sqlite error log [${sqliteDb}]"
-    fi
-fi
-
-# Start readLog in background and store its PID
-while ! [[ -e "/var/log/daemon.log" ]]; do
-    printOutput "3" "Waiting for daemon.log to be written..."
-    sleep 10
-done
-
-printOutput "3" "Initializing readLog function"
-readLog >> "${logFile}" 2>&1 &
-
-echo "${!}" > "${lockFile}"
-printOutput "3" "Started readLog in background [PID ${!}]"
-
-# Let the script exit while readLog continues
-exit 0
+acquireLock
+initDb
+readLog

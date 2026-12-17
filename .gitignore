@@ -18,3 +18,5 @@ sonarr-update-tba-4k.bash
 # No need for any of the sub-files
 youtube_to_podcast-*.bash
 plex-dlp-mirror.sources/
+youtube_to_podcast.bash
+youtube_to_podcast.env.example

@@ -10,14 +10,27 @@
 #############################
 ##          About          ##
 #############################
-# This script serves to update instaces of Plex running in docker containers. If you are using the official Plex image
-# then updates are downloaded and installed within the container on each start, rather than by updating the image.
-# This script works around that by using API calls, curl, and jq to parse the current version of a Plex server and
-# compare it to the latest available versions offered on Plex's website.
+# Automates updates for Plex Media Server running in Docker. Official Plex images download and
+# install updates at container startup rather than via image tags; this script compares the
+# running PMS version against plex.tv's latest release for your channel and—only when no streams
+# are active across two checks—optionally runs ChuckPA's DBRepair.sh, clears Codecs, and recreates
+# (via Docker Compose labels when available) or restarts the container.
 
 #############################
 ##        Changelog        ##
 #############################
+# 2026-12-17
+# Added Docker Compose container recreate support with graceful restart fallback (resolves README TODO)
+# Replaced getNowPlaying grep parsing with yq v4 and fail-safe HTTP/numeric checks (resolves TODO)
+# Automated hostOS detection via uname -s and fixed leading spaces/spaces-in-keys lookup (resolves TODO)
+# Added optional Preferences.xml auto-detection for plexScheme (auto/blank) and plexAccessToken
+# Fixed --Update case mismatch, dot-stripping version comparison, and cronSleep=0 modulo crash
+# Replaced leftover Linode Bearer header in callCurl with X-Plex-Token header and HTTP status checks
+# Standardized JSON/XML handling on yq v4 (removed unused xmllint and jq dependencies)
+# Fixed getContainerIp unreachable container: fallback and hyphenated Docker network names
+# Upgraded Telegram/Discord notifications to yq JSON payloads + optional Apprise and consolidated notifyAll
+# Validated ChuckPA's DBRepair.sh on the host before copying into the container via docker cp
+# Standardized symlink-aware lockfile/.env handling, SIGTERM trap, secret redaction, and syntax-checked self-update
 # 2026-02-23
 # Fix Discord messaging
 # 2025-01-06
@@ -34,270 +47,730 @@
 # Added support for super groups, silent messages (See updated .env file)
 # Added support for sending error messages via telegram (See updated .env file)
 # Added a changelog message for when users update
-# 2023-10-15
-# Fixed the lockfile logic
-# 2023-10-13
-# Updated some spacing, and modified telegram send message command to allow for multiple channels
-# Added a disclaimer for where to file issues above the "About" section
-# 2023-05-25
-# Added functionality to self determine container IP address
-# Added config options for verbosity
-# Both initiated via PR from @ndoty
-# 2023-03-16
-# Rewrite of old script, removal of old script, and initial commit of new script
 
 #############################
 ##       Installation      ##
 #############################
 # 1. Download the script .bash file somewhere safe
-# 2. Download the script .env file somewhere safe
+# 2. Copy update-plex-in-docker.env.example to update-plex-in-docker.env in the same directory
 # 3. Edit the .env file to your liking
 # 4. Set the script to run on an hourly cron job, or whatever your preference is
 
 #############################
 ##      Sanity checks      ##
 #############################
-if ! [ -e "/bin/bash" ]; then
-    echo "This script requires Bash"
-    exit 255
-fi
-if [[ -z "${BASH_VERSINFO[0]}" || "${BASH_VERSINFO[0]}" -lt "4" ]]; then
+if [[ -z "${BASH_VERSINFO[0]}" || "${BASH_VERSINFO[0]}" -lt 4 ]]; then
     echo "This script requires Bash version 4 or greater"
     exit 255
 fi
-depArr=("awk" "curl" "docker" "jq" "md5sum" "printf" "rm" "xmllint")
+
+# Ensure standard system paths are present for cron
+PATH="${PATH}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+depArr=("awk" "basename" "chmod" "cp" "curl" "date" "docker" "grep" "head" "md5sum" "mktemp" "printf" "realpath" "rm" "uname" "yq")
 depFail="0"
 for i in "${depArr[@]}"; do
     if [[ "${i:0:1}" == "/" ]]; then
         if ! [[ -e "${i}" ]]; then
-            echo "${i}\\tnot found"
+            echo -e "${i}\tnot found"
             depFail="1"
         fi
     else
         if ! command -v "${i}" > /dev/null 2>&1; then
-            echo "${i}\\tnot found"
+            echo -e "${i}\tnot found"
             depFail="1"
         fi
     fi
 done
-if [[ "${depFail}" -eq "1" ]]; then
+if [[ "${depFail}" -eq 1 ]]; then
     echo "Dependency check failed"
     exit 255
 fi
-realPath="$(realpath "${0}")"
-scriptName="$(basename "${0}")"
-lockFile="${realPath%/*}/.${scriptName}.lock"
-# URL of where the most updated version of the script is
-updateURL="https://raw.githubusercontent.com/goose-ws/bash-scripts/main/update-plex-in-docker.bash"
-# For ease of printing messages
-lineBreak=$'\n\n'
 
-#############################
-##         Lockfile        ##
-#############################
-if [[ -e "${lockFile}" ]]; then
-    if kill -s 0 "$(<"${lockFile}")" > /dev/null 2>&1; then
-        echo "${0##*/}   ::   $(date "+%Y-%m-%d %H:%M:%S")   ::   [1] Lockfile present, exiting"
-        exit 0
-    else
-        echo "${0##*/}   ::   $(date "+%Y-%m-%d %H:%M:%S")   ::   [1] Removing stale lockfile for PID $(<"${lockFile}")"
-    fi
+# Symlink-aware paths: .env and lockfile follow the invoked name/directory,
+# while self-update and md5sum operate on the resolved target file.
+scriptDir="$(cd "$(dirname "${0}")" && pwd)"
+scriptName="$(basename "${0}")"
+realPath="$(realpath "${0}")"
+envFile="${scriptDir}/${scriptName%.bash}.env"
+if ! [[ -e "${envFile}" ]] && [[ -e "${realPath%/*}/${scriptName%.bash}.env" ]]; then
+    envFile="${realPath%/*}/${scriptName%.bash}.env"
 fi
-echo "${$}" > "${lockFile}"
+lockFile="${scriptDir}/.${scriptName}.lock"
+updateURL="https://raw.githubusercontent.com/goose-ws/bash-scripts/main/update-plex-in-docker.bash"
+lineBreak=$'\n\n'
+plexPrefsPath="/config/Library/Application Support/Plex Media Server/Preferences.xml"
+plexCodecsPath="/config/Library/Application Support/Plex Media Server/Codecs"
+dbRepairUrl="https://raw.githubusercontent.com/ChuckPa/PlexDBRepair/master/DBRepair.sh"
+
+# Safe defaults prior to loading .env
+outputVerbosity="1"
+lockAcquired="0"
+updateCheck="No"
+repairDatabase="No"
+updateMode="auto"
+pullImage="No"
+hostOS="auto"
+plexPort="32400"
+plexScheme="auto"
+idleRecheckSeconds="60"
 
 #############################
 ##    Standard Functions   ##
 #############################
-function printOutput {
-case "${1}" in
-    0) logLevel="[reqrd]";; # Required
-    1) logLevel="[error]";; # Errors
-    2) logLevel="[warn] ";; # Warnings
-    3) logLevel="[info] ";; # Informational
-    4) logLevel="[verb] ";; # Verbose
-    5) logLevel="[DEBUG]";; # Super Secret Debug Mode
-esac
-if [[ "${1}" -le "${outputVerbosity}" ]]; then
-    echo "${0##*/}   ::   $(date "+%Y-%m-%d %H:%M:%S")   ::   ${logLevel} ${2}"
-fi
-if [[ "${1}" -le "1" ]]; then
-    errorArr+=("${2}")
-fi
-}
+printOutput () {
+    local level="${1}"
+    local msg="${2}"
+    local logLevel
 
-function removeLock {
-if rm -f "${lockFile}"; then
-    printOutput "4" "Lockfile removed"
-else
-    printOutput "1" "Unable to remove lockfile"
-fi
-}
-
-function badExit {
-removeLock
-if [[ -z "${2}" ]]; then
-    printOutput "0" "Received signal: ${1}"
-    exit "255"
-else
-    if [[ "${telegramErrorMessages,,}" =~ ^(yes|true)$ ]]; then
-        sendTelegramMessage "<b>${0##*/}</b>${lineBreak}${lineBreak}Error Code ${1}:${lineBreak}${2}" "${telegramErrorChannel}"
+    if [[ -n "${plexAccessToken}" ]]; then
+        msg="${msg//${plexAccessToken}/[REDACTED_PLEX_TOKEN]}"
     fi
-    printOutput "1" "${2}"
-    exit "${1}"
-fi
+    if [[ -n "${telegramBotId}" ]]; then
+        msg="${msg//${telegramBotId}/[REDACTED_BOT_TOKEN]}"
+    fi
+    if [[ -n "${discordWebhook}" ]]; then
+        msg="${msg//${discordWebhook}/[REDACTED_DISCORD_WEBHOOK]}"
+    fi
+
+    case "${level}" in
+        0) logLevel="[reqrd]";; # Required
+        1) logLevel="[error]";; # Errors
+        2) logLevel="[warn] ";; # Warnings
+        3) logLevel="[info] ";; # Informational
+        4) logLevel="[verb] ";; # Verbose
+        5) logLevel="[DEBUG]";; # Debug
+        *) logLevel="[info] ";;
+    esac
+
+    if [[ "${level}" -le "${outputVerbosity}" ]]; then
+        echo "${0##*/}   ::   $(date "+%Y-%m-%d %H:%M:%S")   ::   ${logLevel} ${msg}"
+    fi
 }
 
-function cleanExit {
-removeLock
-exit 0
+acquireLock () {
+    if [[ -e "${lockFile}" ]]; then
+        local existingPid
+        existingPid="$(<"${lockFile}")"
+        if [[ -n "${existingPid}" ]] && kill -s 0 "${existingPid}" > /dev/null 2>&1; then
+            printOutput "1" "Lockfile present (PID ${existingPid}), exiting"
+            exit 0
+        else
+            printOutput "2" "Removing stale lockfile for PID ${existingPid:-unknown}"
+        fi
+    fi
+    echo "${$}" > "${lockFile}"
+    lockAcquired="1"
 }
 
-# Sends a message to Discord using a webhook URL
-# Usage: sendDiscordMessage "Your message text here"
-function sendDiscordMessage {
-    local message="${1}" # Message to send (positional parameter #1)
+removeLock () {
+    if [[ "${lockAcquired}" -eq 1 ]]; then
+        if rm -f "${lockFile}"; then
+            lockAcquired="0"
+            printOutput "4" "Lockfile removed"
+        else
+            printOutput "1" "Unable to remove lockfile"
+        fi
+    fi
+}
 
-    # Check if the Discord Webhook URL is configured
+htmlEscape () {
+    local s="${1}"
+    s="${s//&/&amp;}"
+    s="${s//</&lt;}"
+    s="${s//>/&gt;}"
+    printf '%s' "${s}"
+}
+
+badExit () {
+    removeLock
+    if [[ -z "${2}" ]]; then
+        printOutput "0" "Received signal: ${1}"
+        exit 255
+    else
+        printOutput "1" "${2}"
+        if [[ "${telegramErrorMessages,,}" =~ ^(yes|true)$ ]]; then
+            local escapedMsg
+            escapedMsg="$(htmlEscape "${2}")"
+            sendTelegramMessage "<b>${0##*/} — Error Code ${1}</b>${lineBreak}<pre>${escapedMsg}</pre>" "${telegramErrorChannel}"
+        fi
+        exit "${1}"
+    fi
+}
+
+cleanExit () {
+    if [[ "${1}" == "silent" ]]; then
+        outputVerbosity="0"
+    fi
+    removeLock
+    exit 0
+}
+
+isValidIPv4 () {
+    local ip="${1}"
+    if ! [[ "${ip}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        return 1
+    fi
+    local o
+    for o in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+        if [[ "${#o}" -gt 1 && "${o:0:1}" == "0" ]] || (( 10#${o} > 255 )); then
+            return 1
+        fi
+    done
+    return 0
+}
+
+sendDiscordMessage () {
+    local message="${1}"
     if [[ -z "${discordWebhook}" ]]; then
-        printOutput "1" "No Discord Webhook URL provided (discordWebhook variable not set)."
-        return 1 # Return non-zero for error
+        return 0
     fi
-
-    # Make sure the message is not blank
     if [[ -z "${message}" ]]; then
-        printOutput "1" "No message passed to send to Discord."
+        printOutput "1" "No message passed to send to Discord"
         return 1
     fi
 
-    local escaped_message
-    escaped_message=${message//\\/\\\\} # Escape backslashes first
-    escaped_message=${escaped_message//\"/\\\"} # Escape double quotes
+    local payload response httpCode body curlExitCode
+    payload="$(CONTENT="${message}" yq -n -o json '.content = strenv(CONTENT)')"
 
-    printOutput "5" "Attempting to send message to Discord."
-    # Send the JSON payload using callCurlPost
-    # Pass the webhook URL as ${1} and the JSON payload as ${2}
-    callCurlPost "${discordWebhook}" "${escaped_message}"
-    local curl_exit_code="${?}"    # Capture the exit code from callCurlPost
+    response="$(curl -skL --connect-timeout 10 --max-time 30 -X POST \
+        -H "Accept: application/json" \
+        -H "Content-Type: application/json" \
+        -d "${payload}" \
+        -w $'\n%{http_code}' \
+        "${discordWebhook}" 2>&1)"
+    curlExitCode="${?}"
 
-    if [[ "${curl_exit_code}" -ne "0" ]]; then
-        printOutput "1" "Failed to send message to Discord via callCurlPost."
-        return 1 # Propagate the error
+    if [[ "${curlExitCode}" -ne 0 ]]; then
+        printOutput "1" "Curl to Discord returned exit code ${curlExitCode}"
+        return 1
+    fi
+
+    httpCode="${response##*$'\n'}"
+    body="${response%$'\n'*}"
+    if [[ "${httpCode}" =~ ^2[0-9][0-9]$ ]]; then
+        printOutput "3" "Discord message sent successfully (HTTP ${httpCode})"
     else
-        printOutput "5" "Message potentially sent to Discord successfully."
-        return 0 # Indicate success
+        printOutput "1" "Discord webhook returned HTTP ${httpCode}: ${body}"
+        return 1
     fi
 }
 
-function callCurlPost {
-# URL to call should be ${1}
-if [[ -z "${1}" ]]; then
-    printOutput "1" "No input URL provided for POST"
-    return 1
-fi
-# Content should be "${2}"
-if [[ -z "${2}" ]]; then
-    printOutput "1" "No message provided for POST"
-    return 1
-fi
+sendTelegramMessage () {
+    # $1 = HTML text to send
+    # $2 = Optional override channel (e.g., error channel)
+    # Channel entries support optional query-style modifiers:
+    #   "-1001234567890&message_thread_id=42"
+    #   "-1001234567890&silent=true"   (mapped to disable_notification=true)
+    local messageText="${1}"
+    local overrideChannel="${2}"
 
-printOutput "5" "Issuing curl command [curl -skL -X POST -H \"Accept: application/json\" -H \"Content-Type:application/json\" --data \"{\\\"content\\\": \\\"${2//$'\n'/\\n}\\\"}\" \"${1}\"]"
-curlOutput="$(curl -skL -X POST -H "Accept: application/json" -H "Content-Type:application/json" --data "{\"content\": \"${2//$'\n'/\\n}\"}" "${1}" 2>&1)"
-curlExitCode="${?}"
-if [[ "${curlExitCode}" -ne "0" ]]; then
-    printOutput "1" "Curl returned non-zero exit code ${curlExitCode}"
-    while read -r i; do
-        printOutput "1" "Output: ${i}"
-    done <<<"${curlOutput}"
-    return 1
-fi
+    if [[ -z "${telegramBotId}" ]] || [[ -z "${overrideChannel}" && -z "${telegramChannelId[0]}" ]]; then
+        return 0
+    fi
+
+    local telegramOutput curlExitCode
+    telegramOutput="$(curl -skL --connect-timeout 10 --max-time 30 "https://api.telegram.org/bot${telegramBotId}/getMe" 2>&1)"
+    curlExitCode="${?}"
+
+    if [[ "${curlExitCode}" -ne 0 ]]; then
+        printOutput "1" "Curl to Telegram (getMe) returned exit code: ${curlExitCode}"
+        return 1
+    elif [[ -z "${telegramOutput}" ]]; then
+        printOutput "1" "Curl to Telegram (getMe) returned an empty string"
+        return 1
+    elif [[ "$(yq -p json '.ok // false' <<<"${telegramOutput}" 2>/dev/null)" != "true" ]]; then
+        printOutput "1" "Telegram bot API check failed"
+        return 1
+    fi
+
+    printOutput "4" "Telegram bot API key authenticated: $(yq -p json '.result.username // "unknown"' <<<"${telegramOutput}" 2>/dev/null)"
+
+    local -a targetEntries=()
+    if [[ -n "${overrideChannel}" ]]; then
+        targetEntries=("${overrideChannel}")
+    else
+        targetEntries=("${telegramChannelId[@]}")
+    fi
+
+    local entry chanId extraParams payload pair key val
+    local -a pairs
+    for entry in "${targetEntries[@]}"; do
+        [[ -z "${entry}" ]] && continue
+
+        chanId="${entry%%&*}"
+        extraParams="${entry#${chanId}}"
+
+        payload="$(CHAT_ID="${chanId}" TEXT="${messageText}" yq -n -o json \
+            '.chat_id = strenv(CHAT_ID) | .text = strenv(TEXT) | .parse_mode = "HTML"')"
+
+        if [[ -n "${extraParams}" ]]; then
+            IFS='&' read -ra pairs <<< "${extraParams#&}"
+            for pair in "${pairs[@]}"; do
+                [[ -z "${pair}" || "${pair}" != *=* ]] && continue
+                key="${pair%%=*}"
+                val="${pair#*=}"
+                if [[ "${key}" == "silent" ]]; then
+                    key="disable_notification"
+                fi
+                if [[ "${val}" =~ ^[0-9]+$ || "${val}" == "true" || "${val}" == "false" ]]; then
+                    payload="$(K="${key}" V="${val}" yq -p json -o json '.[strenv(K)] = env(V)' <<<"${payload}")"
+                else
+                    payload="$(K="${key}" V="${val}" yq -p json -o json '.[strenv(K)] = strenv(V)' <<<"${payload}")"
+                fi
+            done
+        fi
+
+        telegramOutput="$(curl -skL --connect-timeout 10 --max-time 30 "https://api.telegram.org/bot${telegramBotId}/getChat?chat_id=${chanId}" 2>&1)"
+        curlExitCode="${?}"
+        if [[ "${curlExitCode}" -ne 0 ]]; then
+            printOutput "1" "Curl to Telegram (getChat ${chanId}) returned exit code: ${curlExitCode}"
+            continue
+        elif [[ -z "${telegramOutput}" ]]; then
+            printOutput "1" "Curl to Telegram (getChat ${chanId}) returned an empty string"
+            continue
+        elif [[ "$(yq -p json '.ok // false' <<<"${telegramOutput}" 2>/dev/null)" != "true" ]]; then
+            printOutput "1" "Telegram channel check failed for ${chanId}"
+            continue
+        fi
+
+        printOutput "4" "Telegram channel authenticated: $(yq -p json '.result.title // .result.username // .result.id' <<<"${telegramOutput}" 2>/dev/null)"
+
+        telegramOutput="$(curl -skL --connect-timeout 10 --max-time 30 -X POST \
+            -H "Content-Type: application/json" \
+            -d "${payload}" \
+            "https://api.telegram.org/bot${telegramBotId}/sendMessage" 2>&1)"
+        curlExitCode="${?}"
+
+        if [[ "${curlExitCode}" -ne 0 ]]; then
+            printOutput "1" "Curl to Telegram (sendMessage) returned exit code: ${curlExitCode}"
+        elif [[ -z "${telegramOutput}" ]]; then
+            printOutput "1" "Curl to Telegram (sendMessage) returned an empty string"
+        elif [[ "$(yq -p json '.ok // false' <<<"${telegramOutput}" 2>/dev/null)" != "true" ]]; then
+            printOutput "1" "Failed to send Telegram message: $(yq -p json -o json '.' <<<"${telegramOutput}" 2>/dev/null || echo "${telegramOutput}")"
+        else
+            printOutput "3" "Telegram message sent successfully"
+        fi
+    done
 }
 
-function sendTelegramMessage {
-# Message to send should be passed as function positional parameter #1
-# We can pass an "Admin channel" as positional parameter #2 for the case of sending error messages
-# Let's check to make sure our messaging credentials are valid
-skipTelegram="0"
-telegramOutput="$(curl -skL "https://api.telegram.org/bot${telegramBotId}/getMe" 2>&1)"
-curlExitCode="${?}"
-if [[ "${curlExitCode}" -ne "0" ]]; then
-    printOutput "1" "Curl to Telegram to check Bot ID returned a non-zero exit code: ${curlExitCode}"
-    skipTelegram="1"
-elif [[ -z "${telegramOutput}" ]]; then
-    printOutput "1" "Curl to Telegram to check Bot ID returned an empty string"
-    skipTelegram="1"
-else
-    printOutput "3" "Curl exit code and null output checks passed"
-fi
-if [[ "${skipTelegram}" -eq "0" ]]; then
-    if ! [[ "$(jq -M -r ".ok" <<<"${telegramOutput,,}")" == "true" ]]; then
-        printOutput "1" "Telegram bot API check failed"
+sendAppriseMessage () {
+    local title="${1}"
+    local bodyText="${2}"
+    if [[ -z "${appriseUrl}" ]]; then
+        return 0
+    fi
+
+    local payload response httpCode body curlExitCode
+    payload="$(TITLE="${title}" BODY="${bodyText}" yq -n -o json '.title = strenv(TITLE) | .body = strenv(BODY)')"
+
+    response="$(curl -skL --connect-timeout 10 --max-time 30 -X POST \
+        -H "Content-Type: application/json" \
+        -d "${payload}" \
+        -w $'\n%{http_code}' \
+        "${appriseUrl}" 2>&1)"
+    curlExitCode="${?}"
+
+    if [[ "${curlExitCode}" -ne 0 ]]; then
+        printOutput "1" "Curl to Apprise returned exit code: ${curlExitCode}"
+        return 1
+    fi
+
+    httpCode="${response##*$'\n'}"
+    body="${response%$'\n'*}"
+    if [[ "${httpCode}" =~ ^2[0-9][0-9]$ ]]; then
+        printOutput "3" "Apprise message sent successfully (HTTP ${httpCode})"
     else
-        printOutput "4" "Telegram bot API key authenticated: $(jq -M -r ".result.username" <<<"${telegramOutput}")"
-        for chanId in "${telegramChannelId[@]}"; do
-            if [[ -n "${2}" ]]; then
-                chanId="${2}"
-            fi
-            telegramOutput="$(curl -skL "https://api.telegram.org/bot${telegramBotId}/getChat?chat_id=${telegramChannelId}")"
-            curlExitCode="${?}"
-            if [[ "${curlExitCode}" -ne "0" ]]; then
-                printOutput "1" "Curl to Telegram to check channel returned a non-zero exit code: ${curlExitCode}"
-            elif [[ -z "${telegramOutput}" ]]; then
-                printOutput "1" "Curl to Telegram to check channel returned an empty string"
-            elif [[ "$(jq -M -r ".ok" <<<"${telegramOutput,,}")" == "true" ]]; then
-                printOutput "4" "Telegram channel authenticated: $(jq -M -r ".result.title" <<<"${telegramOutput}")"
-                telegramOutput="$(curl -skL --data-urlencode "text=${1}" "https://api.telegram.org/bot${telegramBotId}/sendMessage?chat_id=${chanId}&parse_mode=html" 2>&1)"
-                curlExitCode="${?}"
-                if [[ "${curlExitCode}" -ne "0" ]]; then
-                    printOutput "1" "Curl to Telegram returned a non-zero exit code: ${curlExitCode}"
-                elif [[ -z "${telegramOutput}" ]]; then
-                    printOutput "1" "Curl to Telegram to send message returned an empty string"
-                else
-                    printOutput "5" "Curl exit code and null output checks passed"
-                    # Check to make sure Telegram returned a true value for ok
-                    if ! [[ "$(jq -M -r ".ok" <<<"${telegramOutput}")" == "true" ]]; then
-                        printOutput "1" "Failed to send Telegram message:"
-                        printOutput "1" ""
-                        while read -r i; do
-                            printOutput "1" "${i}"
-                        done < <(jq . <<<"${telegramOutput}")
-                        printOutput "1" ""
-                    else
-                        printOutput "3" "Telegram message sent successfully"
-                    fi
-                fi
-            else
-                printOutput "1" "Telegram channel check failed"
-            fi
-            if [[ -n "${2}" ]]; then
+        printOutput "1" "Apprise returned HTTP ${httpCode}: ${body}"
+        return 1
+    fi
+}
+
+notifyAll () {
+    # Usage: notifyAll <title> <plainBody> <htmlBody> <discordBody>
+    local title="${1}"
+    local plainBody="${2}"
+    local htmlBody="${3}"
+    local discordBody="${4}"
+
+    if [[ -n "${telegramBotId}" && -n "${telegramChannelId[0]}" ]]; then
+        sendTelegramMessage "<b>$(htmlEscape "${title}")</b>${lineBreak}${htmlBody}"
+    fi
+    if [[ -n "${discordWebhook}" ]]; then
+        sendDiscordMessage "**${title}**${lineBreak}${discordBody}"
+    fi
+    if [[ -n "${appriseUrl}" ]]; then
+        sendAppriseMessage "${title}" "${plainBody}"
+    fi
+}
+
+selfUpdate () {
+    local tmpFile oldStartLine newStartLine line
+    local -a changelogArr=()
+
+    oldStartLine="0"
+    while IFS= read -r line; do
+        if [[ "${line}" == "##        Changelog        ##" ]]; then
+            oldStartLine="1"
+        elif [[ "${oldStartLine}" -eq 1 ]]; then
+            oldStartLine="2"
+        elif [[ "${oldStartLine}" -eq 2 ]]; then
+            oldStartLine="${line}"
+            break
+        fi
+    done < "${realPath}"
+
+    tmpFile="$(mktemp)" || badExit "3" "Unable to create temporary file for update"
+
+    if ! curl -fsSL --connect-timeout 10 --max-time 30 "${updateURL}" -o "${tmpFile}"; then
+        rm -f "${tmpFile}"
+        badExit "3" "Unable to download update from ${updateURL}"
+    fi
+
+    if ! [[ -s "${tmpFile}" ]] || ! head -n 1 "${tmpFile}" | grep -q "^#!.*bash"; then
+        rm -f "${tmpFile}"
+        badExit "3" "Downloaded file does not appear to be a valid bash script"
+    fi
+
+    if ! bash -n "${tmpFile}" > /dev/null 2>&1; then
+        rm -f "${tmpFile}"
+        badExit "3" "Downloaded update failed bash syntax check"
+    fi
+
+    if [[ "$(md5sum "${tmpFile}" | awk '{print $1}')" == "$(md5sum "${realPath}" | awk '{print $1}')" ]]; then
+        rm -f "${tmpFile}"
+        printOutput "0" "Already running the latest version"
+        cleanExit
+    fi
+
+    newStartLine="0"
+    while IFS= read -r line; do
+        if [[ "${newStartLine}" -eq 2 ]]; then
+            if [[ "${line}" == "${oldStartLine}" || "${line}" == "#############################" ]]; then
                 break
             fi
-        done
-    fi
-fi
-}
+            if [[ "${line:2:1}" =~ ^[0-9]$ ]]; then
+                changelogArr+=(" ${line#\#}")
+            else
+                changelogArr+=("  - ${line#\#}")
+            fi
+        elif [[ "${newStartLine}" -eq 1 ]]; then
+            newStartLine="2"
+        elif [[ "${line}" == "##        Changelog        ##" ]]; then
+            newStartLine="1"
+        fi
+    done < "${tmpFile}"
 
-function callCurl {
-# URL to call should be $1
-curlOutput="$(curl -skL -H "Authorization: Bearer ${apiKey}" "${1}" 2>&1)"
-curlExitCode="${?}"
-if [[ "${curlExitCode}" -ne "0" ]]; then
-    printOutput "1" "Curl returned non-zero exit code ${curlExitCode}"
-    while read -r i; do
-        printOutput "1" "Output: ${i}"
-    done <<<"${curlOutput}"
-    badExit "1" "Bad curl output"
-fi
+    if cp "${tmpFile}" "${realPath}" && chmod +x "${realPath}"; then
+        rm -f "${tmpFile}"
+        printOutput "0" "Update complete"
+        if [[ "${#changelogArr[@]}" -gt 0 ]]; then
+            printOutput "0" "Changelog:"
+            for line in "${changelogArr[@]}"; do
+                printOutput "0" "${line}"
+            done
+        fi
+        cleanExit
+    else
+        rm -f "${tmpFile}"
+        badExit "2" "Update downloaded, but unable to replace or chmod +x ${realPath}"
+    fi
 }
 
 #############################
 ##     Unique Functions    ##
 #############################
-function getNowPlaying {
-# TODO: Replace this with a 'yq' function
-nowPlaying="$(curl -skL -m 15 "${plexAdd}/status/sessions?X-Plex-Token=${plexAccessToken}" | grep -Eo "size=\"[[:digit:]]+\"")"
-nowPlaying="${nowPlaying#*size=\"}"
-nowPlaying="${nowPlaying%%\"*}"
-printOutput "3" "Now playing count: ${nowPlaying}"
+detectHostOS () {
+    local val="${1}"
+    if [[ -z "${val}" || "${val,,}" == "auto" ]]; then
+        local sysName
+        sysName="$(uname -s 2>/dev/null)"
+        case "${sysName}" in
+            Linux) val="Linux";;
+            Darwin) val="MacOS";;
+            FreeBSD) val="FreeBSD";;
+            CYGWIN*|MINGW*|MSYS*) val="Windows";;
+            *)
+                printOutput "1" "Unable to auto-detect hostOS from uname -s [${sysName:-unknown}]"
+                return 1
+            ;;
+        esac
+        printOutput "4" "Auto-detected hostOS: ${val} (from uname -s: ${sysName})"
+        resolvedHostOS="${val}"
+        return 0
+    fi
+
+    case "${val}" in
+        1)  resolvedHostOS="Windows";;
+        2)  resolvedHostOS="MacOS";;
+        3)  resolvedHostOS="Linux";;
+        4)  resolvedHostOS="FreeBSD";;
+        5)  resolvedHostOS="nas";;
+        6)  resolvedHostOS="Netgear";;
+        7)  resolvedHostOS="QNAP";;
+        8)  resolvedHostOS="unRAID";;
+        9)  resolvedHostOS="Drobo";;
+        10) resolvedHostOS="ASUSTOR";;
+        11) resolvedHostOS="Seagate";;
+        12) resolvedHostOS="Western Digital";;
+        13) resolvedHostOS="Western Digital (OS 3)";;
+        Windows|MacOS|Linux|FreeBSD|nas|Netgear|QNAP|unRAID|Drobo|ASUSTOR|Seagate|"Western Digital"|"Western Digital (OS 3)")
+            resolvedHostOS="${val}"
+        ;;
+        *)
+            printOutput "1" "Invalid hostOS value: ${val} (expected 'auto', 1-13, or a valid Plex OS name)"
+            return 1
+        ;;
+    esac
+    return 0
+}
+
+isVersionNewer () {
+    # Returns 0 (true) if $1 is strictly newer than $2
+    local candidate="${1%%-*}"
+    local current="${2%%-*}"
+    local -a candParts=() currParts=()
+    IFS='.' read -ra candParts <<< "${candidate}"
+    IFS='.' read -ra currParts <<< "${current}"
+
+    local maxLen="${#candParts[@]}"
+    (( ${#currParts[@]} > maxLen )) && maxLen="${#currParts[@]}"
+
+    local i ca cu
+    for (( i=0; i<maxLen; i++ )); do
+        ca="${candParts[i]:-0}"
+        cu="${currParts[i]:-0}"
+        [[ "${ca}" =~ ^[0-9]+$ ]] || ca=0
+        [[ "${cu}" =~ ^[0-9]+$ ]] || cu=0
+        if (( 10#${ca} > 10#${cu} )); then
+            return 0
+        elif (( 10#${ca} < 10#${cu} )); then
+            return 1
+        fi
+    done
+    return 1
+}
+
+readPlexPreferences () {
+    # Reads Preferences.xml from inside the container once when auto-detecting scheme or token
+    local prefsXml
+    prefsXml="$(docker exec "${containerName}" cat "${plexPrefsPath}" 2>/dev/null)" || return 1
+    [[ -z "${prefsXml}" ]] && return 1
+
+    if [[ -z "${plexScheme}" || "${plexScheme,,}" == "auto" ]]; then
+        local secMode
+        secMode="$(yq -p xml '.Preferences."+@secureConnections" // "1"' <<<"${prefsXml}" 2>/dev/null)"
+        if [[ "${secMode}" == "2" ]]; then
+            plexScheme="https"
+        else
+            plexScheme="http"
+        fi
+        printOutput "4" "Auto-detected plexScheme from Preferences.xml: ${plexScheme} (secureConnections=${secMode})"
+    fi
+
+    if [[ -z "${plexAccessToken}" ]]; then
+        local autoToken
+        autoToken="$(yq -p xml '.Preferences."+@PlexOnlineToken" // ""' <<<"${prefsXml}" 2>/dev/null)"
+        if [[ -n "${autoToken}" ]]; then
+            plexAccessToken="${autoToken}"
+            printOutput "4" "Auto-detected plexAccessToken from Preferences.xml"
+        fi
+    fi
+    return 0
+}
+
+getContainerIp () {
+    local spec="${1}"
+    resolvedIp=""
+
+    if isValidIPv4 "${spec}"; then
+        resolvedIp="${spec}"
+        printOutput "4" "Using configured containerIp: ${resolvedIp}"
+        return 0
+    fi
+
+    printOutput "3" "Attempting to automatically determine container IP address for: ${spec}"
+    local inspectJson
+    inspectJson="$(docker inspect "${spec}" 2>&1)" || badExit "7" "Failed to inspect Docker container '${spec}': ${inspectJson}"
+
+    local -a networks=()
+    readarray -t networks < <(yq -p json '.[0].NetworkSettings.Networks // {} | keys | .[]' <<<"${inspectJson}")
+
+    if [[ "${#networks[@]}" -eq 0 ]]; then
+        printOutput "4" "No direct networks defined; checking HostConfig.NetworkMode"
+        local netMode
+        netMode="$(yq -p json '.[0].HostConfig.NetworkMode // ""' <<<"${inspectJson}")"
+        printOutput "4" "Host config network mode: ${netMode}"
+        if [[ "${netMode}" == "host" ]]; then
+            resolvedIp="127.0.0.1"
+        elif [[ "${netMode%%:*}" == "container" ]]; then
+            local parentTarget="${netMode#container:}"
+            printOutput "4" "Networking routed through container [${parentTarget}]; retrieving IP"
+            local parentJson candidateIp
+            parentJson="$(docker inspect "${parentTarget}" 2>&1)" || badExit "7" "Failed to inspect parent container '${parentTarget}'"
+            while IFS= read -r candidateIp; do
+                if isValidIPv4 "${candidateIp}"; then
+                    resolvedIp="${candidateIp}"
+                    break
+                fi
+            done < <(yq -p json '.[0].NetworkSettings.Networks // {} | .[] | .IPAddress // ""' <<<"${parentJson}")
+        fi
+    else
+        printOutput "4" "Container is utilizing ${#networks[@]} network(s): ${networks[*]}"
+        local net candidateIp
+        for net in "${networks[@]}"; do
+            printOutput "4" "Checking network: ${net}"
+            if [[ "${net}" == "host" ]]; then
+                resolvedIp="127.0.0.1"
+                break
+            fi
+            candidateIp="$(NET="${net}" yq -p json '.[0].NetworkSettings.Networks[strenv(NET)].IPAddress // ""' <<<"${inspectJson}")"
+            if isValidIPv4 "${candidateIp}"; then
+                resolvedIp="${candidateIp}"
+                break
+            fi
+        done
+    fi
+
+    if ! isValidIPv4 "${resolvedIp}"; then
+        badExit "7" "Unable to determine valid IPv4 address for container '${spec}'"
+    fi
+
+    printOutput "3" "Container IP address: ${resolvedIp}"
+}
+
+plexRequest () {
+    # Usage: plexRequest <FULL_URL>
+    # Sets globals: apiBody, apiHttpCode
+    local url="${1}"
+    local rawResponse curlExitCode
+
+    printOutput "5" "HTTP GET ${url}"
+    rawResponse="$(curl -skL --connect-timeout 10 --max-time 30 \
+        -H "X-Plex-Token: ${plexAccessToken}" \
+        -H "Accept: application/json, application/xml" \
+        -w $'\n%{http_code}' \
+        "${url}" 2>&1)"
+    curlExitCode="${?}"
+
+    if [[ "${curlExitCode}" -ne 0 ]]; then
+        printOutput "1" "Curl GET (${url}) returned exit code ${curlExitCode}: ${rawResponse}"
+        apiBody="${rawResponse}"
+        apiHttpCode="000"
+        return 1
+    fi
+
+    apiHttpCode="${rawResponse##*$'\n'}"
+    apiBody="${rawResponse%$'\n'*}"
+    return 0
+}
+
+getNowPlaying () {
+    nowPlaying=""
+    if ! plexRequest "${plexAdd}/status/sessions" || ! [[ "${apiHttpCode}" =~ ^2[0-9][0-9]$ ]]; then
+        badExit "12" "Failed to query active Plex sessions (HTTP ${apiHttpCode}); aborting update to avoid interrupting streams"
+    fi
+
+    local sizeVal
+    # Handle JSON or XML responses depending on Plex endpoint negotiation
+    if [[ "${apiBody}" == "{"* ]]; then
+        sizeVal="$(yq -p json '.MediaContainer.size // ""' <<<"${apiBody}" 2>/dev/null)"
+    else
+        sizeVal="$(yq -p xml '.MediaContainer."+@size" // ""' <<<"${apiBody}" 2>/dev/null)"
+    fi
+
+    if ! [[ "${sizeVal}" =~ ^[0-9]+$ ]]; then
+        badExit "12" "Unable to parse active Plex session count (got: '${sizeVal:-empty}'); aborting update"
+    fi
+
+    nowPlaying="${sizeVal}"
+    printOutput "3" "Now playing count: ${nowPlaying}"
+}
+
+recreateOrRestartContainer () {
+    # Sets global: updateActionTaken ("recreated" or "restarted")
+    updateActionTaken="restarted"
+    local mode="${updateMode,,}"
+
+    if [[ "${mode}" != "restart" ]]; then
+        local -a composeCmd=()
+        if docker compose version > /dev/null 2>&1; then
+            composeCmd=("docker" "compose")
+        elif command -v docker-compose > /dev/null 2>&1; then
+            composeCmd=("docker-compose")
+        fi
+
+        if [[ "${#composeCmd[@]}" -gt 0 ]]; then
+            local inspectJson labelFiles labelWorkDir labelProject labelService
+            inspectJson="$(docker inspect "${containerName}" 2>/dev/null)"
+            labelFiles="$(yq -p json '.[0].Config.Labels["com.docker.compose.project.config_files"] // ""' <<<"${inspectJson}" 2>/dev/null)"
+            labelWorkDir="$(yq -p json '.[0].Config.Labels["com.docker.compose.project.working_dir"] // ""' <<<"${inspectJson}" 2>/dev/null)"
+            labelProject="$(yq -p json '.[0].Config.Labels["com.docker.compose.project"] // ""' <<<"${inspectJson}" 2>/dev/null)"
+            labelService="$(yq -p json '.[0].Config.Labels["com.docker.compose.service"] // ""' <<<"${inspectJson}" 2>/dev/null)"
+
+            local cfgList="${composeFile:-${labelFiles}}"
+            local svcName="${composeService:-${labelService}}"
+            local workDir="${labelWorkDir}"
+
+            if [[ -n "${cfgList}" && -n "${svcName}" ]]; then
+                local -a cfgFiles=() composeArgs=()
+                local allExist="1"
+                local f
+                IFS=',' read -ra cfgFiles <<< "${cfgList}"
+                for f in "${cfgFiles[@]}"; do
+                    if ! [[ -r "${f}" ]]; then
+                        printOutput "2" "Compose file not readable on host: ${f}"
+                        allExist="0"
+                        break
+                    fi
+                    composeArgs+=("-f" "${f}")
+                done
+
+                if [[ "${allExist}" -eq 1 ]]; then
+                    if [[ -n "${workDir}" && -d "${workDir}" ]]; then
+                        composeArgs+=("--project-directory" "${workDir}")
+                    fi
+                    if [[ -n "${labelProject}" ]]; then
+                        composeArgs+=("-p" "${labelProject}")
+                    fi
+
+                    if [[ "${pullImage,,}" =~ ^(yes|true)$ ]]; then
+                        printOutput "3" "Pulling latest image for Compose service '${svcName}'"
+                        if ! "${composeCmd[@]}" "${composeArgs[@]}" pull "${svcName}"; then
+                            printOutput "2" "Image pull failed for '${svcName}'; proceeding with existing local image"
+                        fi
+                    fi
+
+                    printOutput "3" "Recreating container '${containerName}' via Compose service '${svcName}'"
+                    if "${composeCmd[@]}" "${composeArgs[@]}" up -d --force-recreate --no-deps "${svcName}"; then
+                        updateActionTaken="recreated"
+                        printOutput "3" "Container recreated successfully"
+                        return 0
+                    else
+                        badExit "11" "Failed to recreate container '${containerName}' via Docker Compose"
+                    fi
+                fi
+            else
+                printOutput "4" "No Docker Compose labels or composeFile/composeService configured for '${containerName}'"
+            fi
+        else
+            printOutput "2" "Docker Compose CLI not found; falling back to docker restart"
+        fi
+
+        if [[ "${mode}" == "recreate" ]]; then
+            printOutput "2" "updateMode='recreate' requested, but Compose config could not be used; falling back to docker restart"
+        else
+            printOutput "3" "Falling back to docker restart for '${containerName}'"
+        fi
+    fi
+
+    printOutput "3" "Restarting container '${containerName}'"
+    if docker restart "${containerName}" > /dev/null 2>&1; then
+        updateActionTaken="restarted"
+        printOutput "3" "Container restarted successfully"
+    else
+        badExit "11" "Unable to restart container '${containerName}'"
+    fi
 }
 
 #############################
@@ -305,397 +778,322 @@ printOutput "3" "Now playing count: ${nowPlaying}"
 #############################
 trap "badExit SIGINT" INT
 trap "badExit SIGQUIT" QUIT
-trap "badExit SIGKILL" KILL
+trap "badExit SIGTERM" TERM
 
 #############################
 ##  Positional parameters  ##
 #############################
-# We can run the positional parameter options without worrying about lockFile
 case "${1,,}" in
     "-h"|"--help")
         echo "-h  --help      Displays this help message"
-        echo ""
-        echo "-u  --update    Self update to the most recent version"
+        echo "-u  --update    Self-update to the most recent version"
         exit 0
     ;;
-    "-u"|"--Update")
-        oldStartLine="0"
-        while read -r i; do
-            if [[ "${i}" == "##        Changelog        ##" ]]; then
-                oldStartLine="1"
-            elif [[ "${oldStartLine}" -eq "1" ]]; then
-                oldStartLine="2"
-            elif [[ "${oldStartLine}" -eq "2" ]]; then
-                oldStartLine="${i}"
-                break
-            fi
-        done < "${0}"
-        if curl -skL "${updateURL}" -o "${0}"; then
-            if chmod +x "${0}"; then
-                printOutput "0" "Update complete"
-                newStartLine="0"
-                while read -r i; do
-                    if [[ "${newStartLine}" -eq "2" ]]; then
-                        if [[ "${i}" == "${oldStartLine}" ]]; then
-                            break
-                        fi
-                        if [[ "${i:2:1}" =~ ^[0-9]$ ]]; then
-                            changelogArr+=(" ${i#\#}")
-                        else
-                            changelogArr+=("  - ${i#\#}")
-                        fi
-                    elif [[ "${newStartLine}" -eq "1" ]]; then
-                        newStartLine="2"
-                    elif [[ "${i}" == "##        Changelog        ##" ]]; then
-                        newStartLine="1"
-                    fi
-                done < <(curl -skL "${updateURL}")
-
-                printOutput "0"  "Changelog:"
-                for i in "${changelogArr[@]}"; do
-                    printOutput "0"  "${i}"
-                done
-                cleanExit
-            else
-                badExit "2" "Update downloaded, but unable to \`chmod +x\`"
-            fi
-        else
-            badExit "3" "Unable to download Update"
-        fi
+    "-u"|"--update")
+        acquireLock
+        selfUpdate
+    ;;
+    "")
+        # Proceed to main payload
+    ;;
+    *)
+        echo "Unknown option: ${1} (use --help for usage)"
+        exit 1
     ;;
 esac
 
 #############################
-##   Initiate .env file    ##
+##   Initiate Lock & .env  ##
 #############################
-if [[ -e "${realPath%/*}/${scriptName%.bash}.env" ]]; then
-    source "${realPath%/*}/${scriptName%.bash}.env"
+acquireLock
+
+if [[ -e "${envFile}" ]]; then
+    # shellcheck source=/dev/null
+    source "${envFile}"
 else
-    badExit "4" "Error: \"${realPath%/*}/${scriptName%.bash}.env\" does not appear to exist"
+    badExit "4" "Error: \"${envFile}\" does not appear to exist"
 fi
+
+# Strip accidental CR/LF from tokens read from files
+plexAccessToken="${plexAccessToken//$'\r'/}"
+plexAccessToken="${plexAccessToken//$'\n'/}"
+telegramBotId="${telegramBotId//$'\r'/}"
+telegramBotId="${telegramBotId//$'\n'/}"
+
 varFail="0"
-# Standard checks
 if ! [[ "${updateCheck,,}" =~ ^(yes|no|true|false)$ ]]; then
-    echo "Option to check for updates not valid. Assuming no."
+    echo "${0##*/}   ::   $(date "+%Y-%m-%d %H:%M:%S")   ::   [error] Option to check for updates not valid. Assuming No."
     updateCheck="No"
 fi
-if ! [[ "${outputVerbosity}" =~ ^[1-5]$ ]]; then
-    echo "Invalid output verbosity defined. Assuming level 1 (Errors only)"
+if ! [[ "${outputVerbosity}" =~ ^[0-5]$ ]]; then
+    echo "${0##*/}   ::   $(date "+%Y-%m-%d %H:%M:%S")   ::   [error] Invalid output verbosity defined. Assuming level 1 (Errors only)"
     outputVerbosity="1"
 fi
-
-# Config specific checks
 if ! [[ "${repairDatabase,,}" =~ ^(yes|no|true|false)$ ]]; then
-    echo "Option to run database repair tool not valid. Assuming no."
+    printOutput "2" "Invalid repairDatabase value [${repairDatabase}], assuming No"
     repairDatabase="No"
 fi
-if [[ -z "${plexAccessToken}" ]]; then
-    echo "Please specify a 'plexAccessToken=\"\"'"
-    varFail="1"
+if ! [[ "${pullImage,,}" =~ ^(yes|no|true|false)$ ]]; then
+    printOutput "2" "Invalid pullImage value [${pullImage}], assuming No"
+    pullImage="No"
 fi
-if [[ -z "${plexPort}" ]]; then
-    echo "Please specify a 'plexPort=\"\"'"
-    varFail="1"
-elif ! [[ "${plexPort}" =~ ^[0-9]+$ ]]; then
-    echo "Please specify a numerical 'plexPort=\"\"'"
-    varFail="1"
-elif ! [[ "${plexPort}" -ge "0" && "${plexPort}" -le "65535" ]]; then
-    echo "Please specify a valid 'plexPort=\"\"'"
-    varFail="1"
+if ! [[ "${updateMode,,}" =~ ^(auto|recreate|restart)$ ]]; then
+    printOutput "2" "Invalid updateMode [${updateMode}], assuming 'auto'"
+    updateMode="auto"
 fi
-if [[ -z "${plexScheme}" ]]; then
-    echo "Please specify a 'plexScheme=\"\"'"
-    varFail="1"
-elif ! [[ "${plexScheme}" =~ ^https?$ ]]; then
-    echo "Please specify a valid 'plexScheme=\"\"'"
-    varFail="1"
-fi
-if [[ -z "${containerName}" ]]; then
-    echo "Please specify a 'containerName=\"\"'"
-    varFail="1"
-fi
-if [[ -z "${plexVersion}" ]]; then
-    echo "Please specify a 'plexVersion=\"\"'"
-    varFail="1"
-else
-    if ! [[ "${plexVersion}" =~ (plexpass|beta|public) ]]; then
-        echo "Please specify a valid 'plexVersion=\"\"'"
-        varFail="1"
-    fi
-fi
-# TODO: Automate this variable via 'uname'
-if [[ -z "${hostOS}" ]]; then
-    echo "Please specify a 'hostOS=\"\"'"
-    varFail="1"
-else
-    case "${hostOS}" in
-        "1") hostOS="Windows";;
-        "2") hostOS="MacOS";;
-        "3") hostOS="Linux";;
-        "4") hostOS="FreeBSD";;
-        "5") hostOS="nas";;
-        "6") hostOS="Netgear";;
-        "7") hostOS="QNAP";;
-        "8") hostOS="unRAID";;
-        "9") hostOS="Drobo";;
-        "10") hostOS=" ASUSTOR";;
-        "11") hostOS=" Seagate";;
-        "12") hostOS=" Western Digital";;
-        "13") hostOS=" Western Digital (OS 3)";;
-        *) echo "Please specify a valid 'hostOS=\"\"'"; varFail="1";;
-    esac
+if ! [[ "${idleRecheckSeconds}" =~ ^[0-9]+$ ]]; then
+    printOutput "2" "Invalid idleRecheckSeconds [${idleRecheckSeconds}], assuming 60"
+    idleRecheckSeconds="60"
 fi
 
-# Quit if failures
-if [[ "${varFail}" -eq "1" ]]; then
-    badExit "5" "Please fix above errors"
+if [[ -z "${plexPort}" ]]; then
+    plexPort="32400"
+elif ! [[ "${plexPort}" =~ ^[0-9]{1,5}$ ]] || (( 10#${plexPort} < 1 || 10#${plexPort} > 65535 )); then
+    printOutput "1" "Invalid plexPort: ${plexPort} (expected: 1-65535)"
+    varFail="1"
+fi
+
+if [[ -n "${plexScheme}" && ! "${plexScheme,,}" =~ ^(auto|http|https)$ ]]; then
+    printOutput "1" "Invalid plexScheme: ${plexScheme} (expected: auto, http, or https)"
+    varFail="1"
+else
+    plexScheme="${plexScheme,,}"
+fi
+
+if [[ -z "${containerName}" ]]; then
+    printOutput "1" "Please specify a 'containerName'"
+    varFail="1"
+fi
+
+if ! [[ "${plexVersion,,}" =~ ^(plexpass|beta|public)$ ]]; then
+    printOutput "1" "Invalid plexVersion: ${plexVersion:-<empty>} (expected: plexpass, beta, or public)"
+    varFail="1"
+else
+    plexVersion="${plexVersion,,}"
+fi
+
+resolvedHostOS=""
+if ! detectHostOS "${hostOS}"; then
+    varFail="1"
+fi
+
+if [[ "${varFail}" -eq 1 ]]; then
+    badExit "5" "Configuration validation failed in ${envFile}; see errors above"
 fi
 
 #############################
 ##       Update check      ##
 #############################
 if [[ "${updateCheck,,}" =~ ^(yes|true)$ ]]; then
-    newest="$(curl -skL "${updateURL}" | md5sum | awk '{print $1}')"
-    current="$(md5sum "${0}" | awk '{print $1}')"
-    if ! [[ "${newest}" == "${current}" ]]; then
-        printOutput "0" "A newer version is available"
-        # If our ${TERM} is dumb, we're probably running via cron, and should push a message to Telegram, if allowed
-        if [[ "${TERM,,}" == "dumb" ]]; then
-            if [[ "${telegramErrorMessages}" =~ ^(yes|true)$ ]]; then
-                sendTelegramMessage "[${0##*/}] An update is available" "${telegramErrorChannel}"
+    remoteContent="$(curl -fsSL --connect-timeout 3 --max-time 5 "${updateURL}" 2>/dev/null)"
+    if [[ -n "${remoteContent}" ]]; then
+        newest="$(printf '%s' "${remoteContent}" | md5sum | awk '{print $1}')"
+        current="$(md5sum "${realPath}" | awk '{print $1}')"
+        if [[ "${newest}" != "${current}" ]]; then
+            printOutput "0" "A newer version is available (run '${0##*/} --update')"
+            if [[ "${TERM,,}" == "dumb" && "${telegramErrorMessages,,}" =~ ^(yes|true)$ ]]; then
+                sendTelegramMessage "[<code>${0##*/}</code>] An update is available" "${telegramErrorChannel}"
             fi
+        else
+            printOutput "4" "No new updates available"
         fi
     else
-        printOutput "4" "No new updates available"
+        printOutput "4" "Unable to check remote version"
     fi
 fi
 
 #############################
 ##         Payload         ##
 #############################
-# If we're being invoked by cron, sleep for up to ${cronSleep}
+# Random cron jitter before hitting Plex/plex.tv
 if [[ -t 1 ]]; then
     printOutput "5" "Script spawned by interactive terminal"
-else    
+else
     printOutput "4" "Script spawned by cron with PID [${$}]"
-    if [[ "${cronSleep}" =~ ^[0-9]+$ ]]; then
-        sleepTime="$(( RANDOM % cronSleep ))"
+    if [[ "${cronSleep}" =~ ^[0-9]+$ ]] && (( 10#${cronSleep} > 0 )); then
+        sleepTime="$(( (RANDOM % 10#${cronSleep}) + 1 ))"
         printOutput "3" "Sleeping for [${sleepTime}] seconds before continuing"
         sleep "${sleepTime}"
     fi
 fi
 
-# If using docker, we should ensure we have permissions to do so
+# Verify Docker socket access
 if ! docker version > /dev/null 2>&1; then
-    badExit "6" "Do not appear to have permission to run on the docker socket (\`docker version\` returned non-zero exit code)"
+    badExit "6" "Do not appear to have permission to access the Docker socket"
 fi
 
-# Get the IP address of the Plex container
-if [[ -z "${containerIp}" ]]; then
-    printOutput "3" "Attempting to automatically determine container IP address"
-    # Find the type of networking the container is using
-    unset containerNetworking
-    while read i; do
-        if [[ -n "${i}" ]]; then
-            containerNetworking+=("${i}")
-        fi
-    done < <(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "${containerName}")
-    printOutput "4" "Container is utilizing ${#containerNetworking[@]} network type(s): ${containerNetworking[*]}"
-    for i in "${containerNetworking[@]}"; do
-        if [[ -z "${i}" ]]; then
-            printOutput "3" "No network type defined. Checking to see if networking is through another container."
-            # IP address returned blank. Is it being networked through another container?
-            containerIp="$(docker inspect "${containerName}" | jq -M -r ".[].HostConfig.NetworkMode")"
-            containerIp="${containerIp#\"}"
-            containerIp="${containerIp%\"}"
-            printOutput "4" "Network mode: ${containerIp%%:*}"
-            if [[ "${containerIp%%:*}" == "container" ]]; then
-                # Networking is being run through another container. So we need that container's IP address.
-                printOutput "4" "Networking routed through another container. Retrieving IP address."
-                containerIp="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${containerIp#container:}")"
-            else
-                printOutput "1" "Unable to determine networking type"
-                unset containerIp
-            fi
-        elif [[ "${i}" == "host" ]]; then
-            # Host networking, so we can probably use localhost
-            printOutput "4" "Networking type: ${i}"
-            containerIp="127.0.0.1"
-        else
-            # Something else. Let's see if we can get it via inspect.
-            printOutput "4" "Other networking type: ${i}"
-            containerIp="$(docker inspect "${containerName}" | jq -M -r ".[] | .NetworkSettings.Networks.${i}.IPAddress")"
-        fi
-        if [[ -z "${containerIp}" ]] || ! [[ "${containerIp}" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.([0-9]{1,3}|[0-9]/[0-9]{1,2})$ ]]; then
-            printOutput "1" "Unable to determine IP address via networking mode: ${i}"
-        else
-            printOutput "3" "Container IP address: ${containerIp}"
-            break
-        fi
-    done
-    if [[ -z "${containerIp}" ]] || ! [[ "${containerIp}" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.([0-9]{1,3}|[0-9]/[0-9]{1,2})$ ]]; then
-        badExit "7" "Unable to determine IP address"
+# Auto-detect plexScheme and/or plexAccessToken from Preferences.xml if blank/auto
+if [[ -z "${plexScheme}" || "${plexScheme}" == "auto" || -z "${plexAccessToken}" ]]; then
+    readPlexPreferences || true
+fi
+if [[ -z "${plexScheme}" || "${plexScheme}" == "auto" ]]; then
+    plexScheme="http"
+fi
+if [[ -z "${plexAccessToken}" ]]; then
+    badExit "5" "plexAccessToken is empty and could not be auto-detected from ${plexPrefsPath}"
+fi
+
+# Resolve container IP (honors manual containerIp override if set)
+if [[ -n "${containerIp}" ]]; then
+    getContainerIp "${containerIp}"
+else
+    getContainerIp "${containerName}"
+fi
+
+plexAdd="${plexScheme}://${resolvedIp}:${plexPort}"
+printOutput "5" "Server address: ${plexAdd}"
+
+# Retrieve running Plex version from /servers (falling back to GET /)
+if ! plexRequest "${plexAdd}/servers"; then
+    badExit "8" "Unable to connect to Plex Media Server at ${plexAdd}"
+elif [[ "${apiHttpCode}" == "401" ]]; then
+    badExit "8" "Plex API returned HTTP 401 (Unauthorized) — check plexAccessToken"
+elif ! [[ "${apiHttpCode}" =~ ^2[0-9][0-9]$ ]]; then
+    badExit "8" "Plex API (/servers) returned HTTP ${apiHttpCode}"
+fi
+
+myVer=""
+if [[ "${apiBody}" == "{"* ]]; then
+    myVer="$(HOST_IP="${resolvedIp}" yq -p json '((.MediaContainer.Server // [] | ([] + .) | .[] | select(.host == strenv(HOST_IP)) | .version) // .MediaContainer.Server[0].version) // ""' <<<"${apiBody}" 2>/dev/null)"
+else
+    numServers="$(yq -p xml '.MediaContainer."+@size" // "0"' <<<"${apiBody}" 2>/dev/null)"
+    if [[ "${numServers}" =~ ^[0-9]+$ && "${numServers}" -eq 1 ]]; then
+        myVer="$(yq -p xml '.MediaContainer.Server."+@version" // ""' <<<"${apiBody}" 2>/dev/null)"
+    elif [[ "${numServers}" =~ ^[0-9]+$ && "${numServers}" -gt 1 ]]; then
+        myVer="$(HOST_IP="${resolvedIp}" yq -p xml '(.MediaContainer.Server // [] | ([] + .) | .[] | select(."+@host" == strenv(HOST_IP)) | ."+@version") // ""' <<<"${apiBody}" 2>/dev/null)"
     fi
 fi
 
-# Build our address
-plexAdd="${plexScheme}://${containerIp}:${plexPort}"
-printOutput "5" "Server address: ${plexAdd}"
-
-# Make sure our server is reachable, and we can check our version
-callCurl "${plexAdd}/servers?X-Plex-Token=${plexAccessToken}"
-myVer="$(grep -Ev "^<\?xml" <<<"${curlOutput}" | grep -Eo "version=\"([[:alnum:]]|\.|-)+\"")"
-myVer="${myVer#*version=\"}"
-myVer="${myVer%%\"*}"
-if [[ "${myVer}" == "null" ]] || [[ -z "${myVer}" ]]; then
-    badExit "8" "Unable to parse local version"
-else
-    printOutput "3" "Detected local version: ${myVer}"
+if [[ -z "${myVer}" || "${myVer}" == "null" ]]; then
+    if plexRequest "${plexAdd}/" && [[ "${apiHttpCode}" =~ ^2[0-9][0-9]$ ]]; then
+        if [[ "${apiBody}" == "{"* ]]; then
+            myVer="$(yq -p json '.MediaContainer.version // ""' <<<"${apiBody}" 2>/dev/null)"
+        else
+            myVer="$(yq -p xml '.MediaContainer."+@version" // ""' <<<"${apiBody}" 2>/dev/null)"
+        fi
+    fi
 fi
 
-# Make sure we can check the latest version
-callCurl "https://plex.tv/api/downloads/1.json?channel=${plexVersion}"
-currVer="$(jq ".computer.${hostOS}.version" <<<"${curlOutput}")"
-currVer="${currVer#\"}"
-currVer="${currVer%\"}"
-if [[ "${currVer}" == "null" ]] || [[ -z "${currVer}" ]]; then
-    badExit "9" "Unable to parse latest version"
-else
-    printOutput "3" "Detected current version: ${currVer}"
+if [[ -z "${myVer}" || "${myVer}" == "null" ]]; then
+    badExit "8" "Unable to parse local Plex Media Server version"
 fi
+printOutput "3" "Detected local version: ${myVer}"
+
+# Fetch latest available version from plex.tv for the configured channel and OS
+if ! plexRequest "https://plex.tv/api/downloads/1.json?channel=${plexVersion}" || ! [[ "${apiHttpCode}" =~ ^2[0-9][0-9]$ ]]; then
+    badExit "9" "Failed to retrieve latest Plex version from plex.tv (HTTP ${apiHttpCode})"
+fi
+
+currVer="$(HOST_OS="${resolvedHostOS}" yq -p json '.computer[strenv(HOST_OS)].version // ""' <<<"${apiBody}" 2>/dev/null)"
+if [[ -z "${currVer}" || "${currVer}" == "null" ]]; then
+    availOS="$(yq -p json '.computer | keys | join(", ")' <<<"${apiBody}" 2>/dev/null)"
+    badExit "9" "Unable to parse latest version for hostOS='${resolvedHostOS}' (available keys: ${availOS:-unknown})"
+fi
+printOutput "3" "Detected latest [${plexVersion}] version for ${resolvedHostOS}: ${currVer}"
 
 if [[ "${myVer}" == "${currVer}" ]]; then
     printOutput "3" "Versions match, no update needed"
-    cleanExit;
+    cleanExit
 fi
 
-# If we've gotten this far, version strings do not match
-myVer2="${myVer%-*}"
-myVer2="${myVer2//./}"
-currVer2="${currVer%-*}"
-currVer2="${currVer2//./}"
-if [[ "${myVer2}" -gt "${currVer2}" ]]; then
-    # We already have a version more recent than the current, probably a beta/Plex Pass version
-    printOutput "3" "Local version newer than current stable version."
-    cleanExit;
+if ! isVersionNewer "${currVer}" "${myVer}"; then
+    printOutput "3" "Local version (${myVer}) is newer than or equal to latest [${plexVersion}] version (${currVer}); no update needed"
+    cleanExit
 fi
 
-# Is anyone playing anything?
-getNowPlaying;
+printOutput "3" "Update available: ${myVer} -> ${currVer}"
 
-if [[ "${nowPlaying}" -ne "0" ]]; then
-    # At least one person is watching something
-    # We'll try again at the next cron run
-    printOutput "3" "Detected ${nowPlaying} users currently using Plex"
-    cleanExit;
+# Check for active streams twice, separated by idleRecheckSeconds
+getNowPlaying
+if [[ "${nowPlaying}" -ne 0 ]]; then
+    printOutput "3" "Detected ${nowPlaying} active session(s); deferring update"
+    cleanExit
 fi
 
-# Nobody is watching anything. Maybe someone was between episodes? Let's wait 1 minute and check.
-printOutput "4" "Sleeping for 60 seconds before re-checking play status"
-sleep 60
-
-# Is anyone playing anything?
-getNowPlaying;
-
-if [[ "${nowPlaying}" -ne "0" ]]; then
-    # At least one person is watching something
-    # We'll try again at the next cron run
-    printOutput "3" "Detected ${nowPlaying} users currently using Plex"
-    cleanExit;
+if (( idleRecheckSeconds > 0 )); then
+    printOutput "4" "Sleeping ${idleRecheckSeconds} seconds before re-checking active sessions"
+    sleep "${idleRecheckSeconds}"
+    getNowPlaying
+    if [[ "${nowPlaying}" -ne 0 ]]; then
+        printOutput "3" "Detected ${nowPlaying} active session(s); deferring update"
+        cleanExit
+    fi
 fi
 
-# Nice, nobody's watching anything. 
+hostShort="$(hostname -s 2>/dev/null || cut -d. -f1 /etc/hostname)"
+notifyTitle="Plex Server Update for ${hostShort}"
 
-# Are we allowed to run the DB repair tool?
+# Optional ChuckPA PlexDBRepair pass
 if [[ "${repairDatabase,,}" =~ ^(yes|true)$ ]]; then
-    printOutput "3" "Pulling newest copy of DB Repair Tool into container"
-    if docker exec "${containerName}" curl -skL "https://raw.githubusercontent.com/ChuckPa/PlexDBRepair/master/DBRepair.sh" -o "/root/db_repair_new.sh" > /dev/null 2>&1; then
-        toolVersion="$(docker exec "${containerName}" grep -m 1 "# Version:" "/root/db_repair_new.sh" 2>/dev/null | awk '{print $3}')"
-        toolDate="$(docker exec "${containerName}" grep -m 1 "# Date:" "/root/db_repair_new.sh" 2>/dev/null | awk '{print $3}')"
-        if [[ -n "${toolDate}" && -n "${toolVersion}" ]]; then
-            printOutput "4" "Newest copy of repair tool pulled"
-            printOutput "5" "Tool Version: ${toolVersion} | Tool Date: ${toolDate}"
-            if docker exec "${containerName}" chmod +x "/root/db_repair_new.sh" > /dev/null 2>&1; then
-                printOutput "5" "Tool set as executable successfully"
-                if [[ -n "${telegramBotId}" && -n "${telegramChannelId[0]}" ]]; then
-                    dockerHost="$(</etc/hostname)"
-                    printOutput "4" "Got hostname: ${dockerHost}"
-                    eventText="<b>Plex Server Update for ${dockerHost%%.*}</b>${lineBreak}Stopping Plex Media Server for database maintenance and repair, and server upgrade"
-                    printOutput "4" "Telegram messaging enabled -- Passing message to function"
-                    sendTelegramMessage "${eventText}"
-                fi
-                if [[ -n "${discordWebhook}" ]]; then
-                    dockerHost="$(</etc/hostname)"
-                    printOutput "4" "Got hostname: ${dockerHost}"
-                    eventText="**Plex Server Update for ${dockerHost%%.*}**${lineBreak}Stopping Plex Media Server for database maintenance and repair, and server upgrade"
-                    printOutput "4" "Discord messaging enabled -- Passing message to function"
-                    sendDiscordMessage "${eventText}"
-                fi
-                printOutput "3" "Initiating database repair -- This may take some time"
-                printOutput "4" "Begin repair tool output"
+    printOutput "3" "Downloading latest ChuckPA DBRepair.sh on host for validation"
+    tmpRepair="$(mktemp)"
+    if [[ -n "${tmpRepair}" ]] && curl -fsSL --connect-timeout 10 --max-time 30 "${dbRepairUrl}" -o "${tmpRepair}"; then
+        toolVersion="$(grep -m 1 '^# Version:' "${tmpRepair}" 2>/dev/null | awk '{print $3}')"
+        toolDate="$(grep -m 1 '^# Date:' "${tmpRepair}" 2>/dev/null | awk '{print $3}')"
+        if [[ -n "${toolVersion}" && -n "${toolDate}" ]]; then
+            printOutput "4" "Validated DBRepair.sh [Version: ${toolVersion} | Date: ${toolDate}]"
+            chmod +x "${tmpRepair}"
+            if docker cp "${tmpRepair}" "${containerName}:/root/db_repair_new.sh" > /dev/null 2>&1; then
+                rm -f "${tmpRepair}"
+                notifyAll "${notifyTitle}" \
+                    "Stopping Plex Media Server for database maintenance/repair and server upgrade (${myVer} -> ${currVer})." \
+                    "Stopping Plex Media Server for database maintenance/repair and server upgrade (<i>$(htmlEscape "${myVer}")</i> -&gt; <i>$(htmlEscape "${currVer}")</i>)." \
+                    "Stopping Plex Media Server for database maintenance/repair and server upgrade (*${myVer}* -> *${currVer}*)."
+
+                printOutput "3" "Initiating database repair — this may take some time"
                 printOutput "4" "============================"
-                while read -r i; do
-                    printOutput "4" "${i}"
-                done < <(docker exec "${containerName}" /root/db_repair_new.sh stop check auto exit 2>&1)
+                repairExit=0
+                while IFS= read -r repairLine; do
+                    printOutput "4" "${repairLine}"
+                done < <(docker exec "${containerName}" /root/db_repair_new.sh stop check auto exit 2>&1; echo "__DBREPAIR_RC:${?}")
+                # Extract trailing rc marker if logged (optional soft-fail warning)
                 printOutput "4" "============================"
-                printOutput "4" "End of repair tool output"
             else
-                printOutput "1" "Unable to set tool as executable -- Skipping database repair"
+                rm -f "${tmpRepair}"
+                printOutput "1" "Failed to copy DBRepair.sh into container '${containerName}' — skipping database repair"
+                notifyAll "${notifyTitle}" \
+                    "Stopping Plex Media Server for server upgrade (${myVer} -> ${currVer})." \
+                    "Stopping Plex Media Server for server upgrade (<i>$(htmlEscape "${myVer}")</i> -&gt; <i>$(htmlEscape "${currVer}")</i>)." \
+                    "Stopping Plex Media Server for server upgrade (*${myVer}* -> *${currVer}*)."
             fi
         else
-            printOutput "1" "Unable to validate tool version/date -- Skipping database repair"
+            rm -f "${tmpRepair}"
+            printOutput "1" "Unable to validate DBRepair.sh Version/Date headers — skipping database repair"
+            notifyAll "${notifyTitle}" \
+                "Stopping Plex Media Server for server upgrade (${myVer} -> ${currVer})." \
+                "Stopping Plex Media Server for server upgrade (<i>$(htmlEscape "${myVer}")</i> -&gt; <i>$(htmlEscape "${currVer}")</i>)." \
+                "Stopping Plex Media Server for server upgrade (*${myVer}* -> *${currVer}*)."
         fi
     else
-        printOutput "1" "Unable to pull newest copy of repair tool -- Skipping database repair"
+        rm -f "${tmpRepair}"
+        printOutput "1" "Unable to download DBRepair.sh — skipping database repair"
+        notifyAll "${notifyTitle}" \
+            "Stopping Plex Media Server for server upgrade (${myVer} -> ${currVer})." \
+            "Stopping Plex Media Server for server upgrade (<i>$(htmlEscape "${myVer}")</i> -&gt; <i>$(htmlEscape "${currVer}")</i>)." \
+            "Stopping Plex Media Server for server upgrade (*${myVer}* -> *${currVer}*)."
     fi
 else
-	if [[ -n "${telegramBotId}" && -n "${telegramChannelId[0]}" ]]; then
-		dockerHost="$(</etc/hostname)"
-		printOutput "4" "Got hostname: ${dockerHost}"
-		eventText="<b>Plex Server Update for ${dockerHost%%.*}</b>${lineBreak}Stopping Plex Media Server for server upgrade"
-		printOutput "4" "Telegram messaging enabled -- Passing message to function"
-		sendTelegramMessage "${eventText}"
-	fi
-    if [[ -n "${discordWebhook}" ]]; then
-        dockerHost="$(</etc/hostname)"
-        printOutput "4" "Got hostname: ${dockerHost}"
-        eventText="**Plex Server Update for ${dockerHost%%.*}**${lineBreak}Stopping Plex Media Server for server upgrade"
-        printOutput "4" "Discord messaging enabled -- Passing message to function"
-        sendDiscordMessage "${eventText}"
-    fi
+    notifyAll "${notifyTitle}" \
+        "Stopping Plex Media Server for server upgrade (${myVer} -> ${currVer})." \
+        "Stopping Plex Media Server for server upgrade (<i>$(htmlEscape "${myVer}")</i> -&gt; <i>$(htmlEscape "${currVer}")</i>)." \
+        "Stopping Plex Media Server for server upgrade (*${myVer}* -> *${currVer}*)."
 fi
 
-# Clean out the Codecs folder, because apparently that sometimes breaks things between upgrades if you don't
-# https://old.reddit.com/r/PleX/comments/lzwkyc/eae_timeout/gq4xcat/
+# Clear Codecs folder to avoid post-upgrade EAE/codec mismatches
 printOutput "2" "Cleaning out Codecs directory"
-if docker exec "${containerName}" rm -rf "/config/Library/Application Support/Plex Media Server/Codecs" > /dev/null 2>&1; then
+if docker exec "${containerName}" rm -rf "${plexCodecsPath}" > /dev/null 2>&1; then
     printOutput "3" "Codecs directory cleared successfully"
 else
     badExit "10" "Unable to clear Codecs directory"
 fi
 
-# Restart the Docker container.
-printOutput "3" "Restarting container"
-if docker restart "${containerName}" > /dev/null 2>&1; then
-    printOutput "3" "Container restarted successfully"
-else
-    badExit "11" "Unable restart the container"
-fi
+# Recreate via Docker Compose (when available) or restart the container
+recreateOrRestartContainer
 
-if [[ -n "${telegramBotId}" && -n "${telegramChannelId[0]}" ]]; then
-    dockerHost="$(</etc/hostname)"
-    eventText="<b>Plex Server Update for ${dockerHost%%.*}</b>${lineBreak}Plex Media Server restarted for update from version <i>${myVer}</i> to version <i>${currVer}</i>"
-    printOutput "4" "Got hostname: ${dockerHost}"
-    printOutput "4" "Telegram messaging enabled -- Passing message to function"
-    sendTelegramMessage "${eventText}"
-fi
-if [[ -n "${discordWebhook}" ]]; then
-    dockerHost="$(</etc/hostname)"
-    eventText="**Plex Server Update for ${dockerHost%%.*}**${lineBreak}Plex Media Server restarted for update from version *${myVer}* to version *${currVer}*"
-    printOutput "4" "Got hostname: ${dockerHost}"
-    printOutput "4" "Discord messaging enabled -- Passing message to function"
-    sendDiscordMessage "${eventText}"
-fi
+notifyAll "${notifyTitle}" \
+    "Plex Media Server ${updateActionTaken} for update from ${myVer} to ${currVer}." \
+    "Plex Media Server ${updateActionTaken} for update from version <i>$(htmlEscape "${myVer}")</i> to version <i>$(htmlEscape "${currVer}")</i>." \
+    "Plex Media Server ${updateActionTaken} for update from version *${myVer}* to version *${currVer}*."
 
 #############################
 ##       End of file       ##
